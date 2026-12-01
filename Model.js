@@ -5,9 +5,6 @@
 var GLYPH_VPN = String.fromCodePoint(0xF0582)
 var GLYPH_CHECK = String.fromCodePoint(0xF012C)
 var GLYPH_SHIELD = String.fromCodePoint(0xF0498)
-var GLYPH_CHEVRON_DOWN = String.fromCodePoint(0xF0140)
-var GLYPH_CHEVRON_UP = String.fromCodePoint(0xF0143)
-var GLYPH_COG = String.fromCodePoint(0xF0493)
 var GLYPH_REFRESH = String.fromCodePoint(0xF0450)
 var GLYPH_FOLDER = String.fromCodePoint(0xF024B)
 var GLYPH_GLOBE = String.fromCodePoint(0xF0AC)
@@ -17,8 +14,98 @@ var GLYPH_SPEED = String.fromCodePoint(0xF04D4)
 var GLYPH_LOCK = String.fromCodePoint(0xF033E)
 var GLYPH_SHIELD_OFF = String.fromCodePoint(0xF099E)
 var GLYPH_TRASH = String.fromCodePoint(0xF0547)
+var GLYPH_COPY = String.fromCodePoint(0xF018F)
 
 // ----------------------------------------------------------------- shared
+
+// A catalog string is a whole sentence with a single %1 placeholder, so a
+// language can move the value wherever its grammar wants it. Never glue
+// translated fragments together in the UI.
+function format(template, value) {
+  var text = template === undefined || template === null ? "" : String(template)
+  var arg = value === undefined || value === null ? "" : String(value)
+  return text.replace("%1", arg)
+}
+
+// The QML side passes the plugin's Commons.Translations.t as `tr`. Tests pass
+// their own, and every call falls back to English when the catalog is missing.
+function trText(tr, key, fallback) {
+  if (typeof tr === "function") {
+    var value = tr(key, fallback)
+    if (typeof value === "string" && value !== "" && value !== key) return value
+  }
+  return fallback
+}
+
+// Text that arrives from a network response or a filename is untrusted. Keep
+// it on one line, strip control characters, and bound it before it reaches the
+// UI (every Text element that shows it is PlainText as well).
+function sanitizeField(value, maxLength) {
+  var text = String(value === undefined || value === null ? "" : value)
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+  var limit = Math.max(0, Number(maxLength) || 0)
+  if (limit > 0 && text.length > limit) text = text.substring(0, limit).trim()
+  return text
+}
+
+function elide(text, limit) {
+  var value = String(text || "").replace(/\s+/g, " ").trim()
+  if (!(limit > 0) || value.length <= limit) return value
+  return value.substring(0, limit - 1) + "…"
+}
+
+function detail(label, value) {
+  return { label: label, value: String(value === undefined || value === null ? "" : value) }
+}
+
+// -------------------------------------------------------------- public IP
+
+function isIPv4(text) {
+  var parts = String(text || "").split(".")
+  if (parts.length !== 4) return false
+  for (var i = 0; i < parts.length; i++) {
+    if (!/^\d{1,3}$/.test(parts[i])) return false
+    if (parts[i].length > 1 && parts[i][0] === "0") return false
+    if (parseInt(parts[i], 10) > 255) return false
+  }
+  return true
+}
+
+// Validates the shape of an IPv6 address rather than every legal spelling:
+// 8 groups of 1-4 hex digits, one "::" allowed to stand in for one or more
+// groups, and an IPv4 tail counted as the two groups it is.
+function isIPv6(text) {
+  var value = String(text || "")
+  if (value === "" || value.length > 45) return false
+  if (!/^[0-9a-fA-F:.]+$/.test(value)) return false
+
+  if (value.indexOf(".") !== -1) {
+    var lastColon = value.lastIndexOf(":")
+    if (lastColon < 0) return false
+    var v4 = value.substring(lastColon + 1)
+    if (!isIPv4(v4)) return false
+    value = value.substring(0, lastColon + 1) + "0:0"
+  }
+
+  var compressed = value.indexOf("::") !== -1
+  if (compressed && value.indexOf("::") !== value.lastIndexOf("::")) return false
+
+  var sides = value.split("::")
+  var groups = []
+  for (var s = 0; s < sides.length; s++) {
+    if (sides[s] === "") continue
+    var part = sides[s].split(":")
+    for (var i = 0; i < part.length; i++) groups.push(part[i])
+  }
+  for (var g = 0; g < groups.length; g++) {
+    if (!/^[0-9a-fA-F]{1,4}$/.test(groups[g])) return false
+  }
+
+  if (compressed) return groups.length <= 7
+  return groups.length === 8
+}
 
 // The exit address lookup answers with a bare address and nothing else. A
 // captive portal's login page, a proxy's error body, or anything else that
@@ -27,23 +114,11 @@ var GLYPH_TRASH = String.fromCodePoint(0xF0547)
 // whatever arrived would be the widget confirming a route it never saw.
 // Returns "" for anything that is not an address literal.
 function parsePublicIp(raw) {
-  var text = String(raw || "").trim()
+  var text = String(raw === undefined || raw === null ? "" : raw).trim()
   // Longest possible IPv6 text form; anything longer is not an address.
   if (text === "" || text.length > 45) return ""
-
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(text)) {
-    var octets = text.split(".")
-    for (var i = 0; i < octets.length; i++) {
-      if (parseInt(octets[i], 10) > 255) return ""
-    }
-    return text
-  }
-
-  // IPv6 has too many legal spellings to re-implement here, so this checks the
-  // alphabet and the shape rather than the grouping.
-  if (/^[0-9a-fA-F:]+$/.test(text) && text.indexOf("::") === text.lastIndexOf("::")) {
-    if (text.indexOf(":") !== -1 && !/:::/.test(text)) return text.toLowerCase()
-  }
+  if (isIPv4(text)) return text
+  if (isIPv6(text)) return text.toLowerCase()
   return ""
 }
 
@@ -55,7 +130,7 @@ function countryCodeToFlag(countryCode) {
 }
 
 function parseGeoIp(raw) {
-  var text = String(raw || "").trim()
+  var text = String(raw === undefined || raw === null ? "" : raw).trim()
   var result = {
     ip: "",
     city: "",
@@ -66,16 +141,19 @@ function parseGeoIp(raw) {
     locationText: ""
   }
   if (text === "") return result
+  // The caller caps curl's response; this is the second line of defence for a
+  // body that still arrives through a proxy or a replaced endpoint.
+  if (text.length > 65536) text = text.substring(0, 65536)
 
   try {
     var data = JSON.parse(text)
-    if (data && typeof data === "object") {
+    if (data && typeof data === "object" && !Array.isArray(data)) {
       result.ip = parsePublicIp(data.ip || data.query || "")
-      result.city = String(data.city || "").trim()
-      result.region = String(data.region || data.regionName || "").trim()
-      result.country = String(data.country || data.countryCode || "").trim()
+      result.city = sanitizeField(data.city, 80)
+      result.region = sanitizeField(data.region || data.regionName, 80)
+      result.country = sanitizeField(data.country || data.countryCode, 80)
       result.flag = countryCodeToFlag(result.country)
-      result.org = String(data.org || "").replace(/^AS\d+\s+/, "").trim()
+      result.org = sanitizeField(data.org, 80).replace(/^AS\d+\s+/, "")
 
       var locParts = []
       if (result.city !== "") locParts.push(result.city)
@@ -86,58 +164,6 @@ function parseGeoIp(raw) {
     result.ip = parsePublicIp(text)
   }
   return result
-}
-
-function elide(text, limit) {
-  var value = String(text || "").replace(/\s+/g, " ").trim()
-  return value.length > limit ? value.substring(0, limit - 1) + "…" : value
-}
-
-function detail(label, value) {
-  return { label: label, value: String(value || "") }
-}
-
-function toggle(key, label, description, value) {
-  return { key: key, label: label, detail: description, value: value === true, busy: false }
-}
-
-function applyPendingToggles(toggles, pending) {
-  if (!pending) return toggles
-  return toggles.map(function(entry) {
-    if (pending[entry.key] === undefined) return entry
-    return { key: entry.key, label: entry.label, detail: entry.detail, value: pending[entry.key] === true, busy: true }
-  })
-}
-
-// --------------------------------------------------------- widget settings
-
-// Which tools the user told the widget to ignore, stored as one comma-separated
-// string so the setting stays hand-editable in shell.json and in Omarchy's own
-// settings dialog, which has no array field. WireGuard is the only backend, but
-// the providers view still needs the vocabulary.
-function parseBackendIds(raw) {
-  var ids = []
-  var parts = String(raw || "").split(",")
-  for (var i = 0; i < parts.length; i++) {
-    var id = parts[i].trim().toLowerCase()
-    if (id !== "" && ids.indexOf(id) === -1) ids.push(id)
-  }
-  return ids
-}
-
-function joinBackendIds(ids) {
-  return ids.join(",")
-}
-
-function toggleBackendId(ids, id) {
-  var next = []
-  var found = false
-  for (var i = 0; i < ids.length; i++) {
-    if (ids[i] === id) found = true
-    else next.push(ids[i])
-  }
-  if (!found) next.push(id)
-  return next
 }
 
 // ---------------------------------------------------------------- WireGuard
@@ -155,7 +181,7 @@ function parseWgInterfaces(raw) {
   var parts = String(raw || "").trim().split(/\s+/)
   for (var i = 0; i < parts.length; i++) {
     var name = parts[i].trim()
-    if (name === "") continue
+    if (name === "" || !/^[A-Za-z0-9_.-]+$/.test(name)) continue
     if (names.indexOf(name) < 0) names.push(name)
   }
   return names
@@ -172,7 +198,7 @@ function parseSysfsStats(raw) {
     if (iface === "") continue
     var rx = parseInt(fields[1], 10) || 0
     var tx = parseInt(fields[2], 10) || 0
-    var endpoint = String(fields[3] || "").trim()
+    var endpoint = sanitizeField(fields[3], 80)
     var allowed = String(fields[4] || "").split(",")
     var defaultRoute = false
     for (var j = 0; j < allowed.length; j++) {
@@ -190,25 +216,43 @@ function parseSysfsStats(raw) {
   return health
 }
 
-function formatBytes(bytes) {
+// The theme is written in the user's language, so the numbers inside these
+// strings go through Commons.I18n.formatNumber when QML supplies it. The
+// defaults keep the pure tests independent of a QML engine.
+function formatNumberDefault(value, decimals) {
+  var n = Number(value)
+  if (!isFinite(n)) n = 0
+  if (decimals > 0) return n.toFixed(decimals)
+  return String(Math.round(n))
+}
+
+function formatBytes(bytes, formatNumber) {
   var value = Math.max(0, Number(bytes) || 0)
   var units = ["B", "KiB", "MiB", "GiB", "TiB"]
   var index = 0
-  while (value >= 1024 && index < units.length - 1) { value /= 1024; index++ }
-  return (index === 0 ? String(Math.floor(value)) : value.toFixed(value >= 10 ? 0 : 1)) + " " + units[index]
+  while (value >= 1024 && index < units.length - 1) {
+    value /= 1024
+    index++
+  }
+  var decimals = index === 0 ? 0 : (value >= 10 ? 0 : 1)
+  var number = typeof formatNumber === "function"
+    ? formatNumber(value, decimals)
+    : formatNumberDefault(value, decimals)
+  return number + " " + units[index]
 }
 
-function formatRate(bytesPerSecond) {
-  return formatBytes(bytesPerSecond) + "/s"
+function formatRate(bytesPerSecond, formatNumber) {
+  return formatBytes(bytesPerSecond, formatNumber) + "/s"
 }
 
-function formatHandshakeAge(timestamp, nowSeconds) {
-  if (!timestamp) return "Never"
-  var seconds = Math.max(0, Math.floor(nowSeconds - timestamp))
-  if (seconds < 60) return seconds + "s ago"
-  if (seconds < 3600) return Math.floor(seconds / 60) + "m ago"
-  if (seconds < 86400) return Math.floor(seconds / 3600) + "h ago"
-  return Math.floor(seconds / 86400) + "d ago"
+function formatHandshakeAge(timestamp, nowSeconds, tr) {
+  var stamp = Number(timestamp) || 0
+  if (!stamp) return trText(tr, "vpn.age.never", "Never")
+  var seconds = Math.max(0, Math.floor((Number(nowSeconds) || Date.now() / 1000) - stamp))
+  if (seconds < 60) return format(trText(tr, "vpn.age.seconds", "%1s ago"), seconds)
+  if (seconds < 3600) return format(trText(tr, "vpn.age.minutes", "%1m ago"), Math.floor(seconds / 60))
+  if (seconds < 86400) return format(trText(tr, "vpn.age.hours", "%1h ago"), Math.floor(seconds / 3600))
+  return format(trText(tr, "vpn.age.days", "%1d ago"), Math.floor(seconds / 86400))
 }
 
 // The config basename is the interface name wg-quick would bring up.
@@ -217,11 +261,31 @@ function wgInterfaceFor(confFile) {
   return base.replace(/\.conf$/i, "")
 }
 
-function wgSummary(profiles) {
+// A file chosen in the desktop portal gets a destination name of our own:
+// only the characters wg-quick accepts, never a path or a leading dot, and
+// short enough for the kernel's interface-name limit. Returns "" for
+// anything that is not a .conf file.
+function safeProfileFileName(path) {
+  var base = String(path || "").replace(/\\/g, "/").split("/").pop()
+  if (!/\.conf$/i.test(base)) return ""
+  var clean = base.slice(0, -5)
+    .replace(/[^A-Za-z0-9_.-]/g, "")
+    .replace(/^[.-]+/, "")
+    .replace(/\.{2,}/g, ".")
+  // The kernel interface name (and so the wg-quick config basename) is
+  // limited to 15 characters; a longer import would never come up.
+  if (clean.length > 15) clean = clean.substring(0, 15).replace(/[.-]+$/, "")
+  if (clean === "") clean = "wg_imported"
+  return clean + ".conf"
+}
+
+function wgSummary(profiles, tr) {
   for (var i = 0; i < profiles.length; i++) {
     if (profiles[i].active) return profiles[i].name
   }
-  return profiles.length === 0 ? "No profiles" : "Not connected"
+  return profiles.length === 0
+    ? trText(tr, "vpn.summary.noProfiles", "No profiles")
+    : trText(tr, "vpn.summary.notConnected", "Not connected")
 }
 
 function parsePingOutput(raw) {
@@ -241,53 +305,60 @@ function parsePingOutput(raw) {
   return result
 }
 
+// A dash rather than a word: the stat card's own label already says what the
+// number means, so the placeholder needs no translation.
 function formatLatency(pingInfo) {
-  if (!pingInfo || pingInfo.latencyMs < 0) {
-    if (pingInfo && pingInfo.packetLoss === 100) return "Unavailable"
-    return "Measuring…"
-  }
+  if (!pingInfo || pingInfo.latencyMs < 0) return "—"
   return Math.round(pingInfo.latencyMs) + " ms"
 }
 
 function formatPacketLoss(pingInfo) {
-  if (!pingInfo || pingInfo.packetLoss < 0) return "0%"
+  if (!pingInfo || pingInfo.packetLoss < 0) return "—"
   return Math.round(pingInfo.packetLoss) + "%"
 }
 
-function wgDetails(profiles, healthByInterface, pingInfo, geoInfo) {
+function wgDetails(profiles, healthByInterface, pingInfo, geoInfo, tr, formatNumber) {
   var rows = []
   for (var i = 0; i < profiles.length; i++) {
     if (!profiles[i].active) continue
     var health = healthByInterface ? healthByInterface[wgInterfaceFor(profiles[i].confFile)] : null
-    rows.push(detail("Profile", profiles[i].name))
-    rows.push(detail("Interface", wgInterfaceFor(profiles[i].confFile)))
+    rows.push(detail(trText(tr, "vpn.detail.profile", "Profile"), profiles[i].name))
+    rows.push(detail(trText(tr, "vpn.detail.interface", "Interface"), wgInterfaceFor(profiles[i].confFile)))
     if (geoInfo && (geoInfo.locationText || geoInfo.flag)) {
       var loc = (geoInfo.flag ? geoInfo.flag + " " : "") + (geoInfo.locationText || geoInfo.country || "")
-      if (loc.trim() !== "") rows.push(detail("Location", loc.trim()))
+      if (loc.trim() !== "") rows.push(detail(trText(tr, "vpn.detail.location", "Location"), loc.trim()))
     }
     if (geoInfo && geoInfo.org) {
-      rows.push(detail("ISP / Network", geoInfo.org))
+      rows.push(detail(trText(tr, "vpn.detail.network", "ISP / Network"), geoInfo.org))
     }
     if (pingInfo !== undefined && pingInfo !== null) {
-      rows.push(detail("Latency", formatLatency(pingInfo)))
-      rows.push(detail("Packet loss", formatPacketLoss(pingInfo)))
+      rows.push(detail(trText(tr, "vpn.detail.latency", "Latency"), formatLatency(pingInfo)))
+      rows.push(detail(trText(tr, "vpn.detail.loss", "Packet loss"), formatPacketLoss(pingInfo)))
     }
     if (health) {
-      if (health.endpoints.length > 0) rows.push(detail("Endpoint", health.endpoints.join(", ")))
-      rows.push(detail("Receiving", formatRate(health.rxRate || 0)))
-      rows.push(detail("Sending", formatRate(health.txRate || 0)))
-      rows.push(detail("Downloaded", formatBytes(health.rxBytes)))
-      rows.push(detail("Uploaded", formatBytes(health.txBytes)))
+      if (health.endpoints.length > 0) rows.push(detail(trText(tr, "vpn.detail.endpoint", "Endpoint"), health.endpoints.join(", ")))
+      rows.push(detail(trText(tr, "vpn.detail.receiving", "Receiving"), formatRate(health.rxRate || 0, formatNumber)))
+      rows.push(detail(trText(tr, "vpn.detail.sending", "Sending"), formatRate(health.txRate || 0, formatNumber)))
+      rows.push(detail(trText(tr, "vpn.detail.downloaded", "Downloaded"), formatBytes(health.rxBytes, formatNumber)))
+      rows.push(detail(trText(tr, "vpn.detail.uploaded", "Uploaded"), formatBytes(health.txBytes, formatNumber)))
       if (health.lastHandshake > 0) {
-        rows.push(detail("Last handshake", formatHandshakeAge(health.lastHandshake, Date.now() / 1000)))
+        rows.push(detail(trText(tr, "vpn.detail.handshake", "Last handshake"),
+          formatHandshakeAge(health.lastHandshake, Date.now() / 1000, tr)))
       }
-      rows.push(detail("Default route", health.defaultRoute ? "Yes" : "No — traffic may bypass the VPN"))
+      rows.push(detail(trText(tr, "vpn.detail.defaultRoute", "Default route"),
+        health.defaultRoute
+          ? trText(tr, "vpn.detail.routeYes", "Yes")
+          : trText(tr, "vpn.detail.routeNo", "No — traffic may bypass the VPN")))
     }
   }
-  if (rows.length > 0) rows.push(detail("Managed by", "wg-quick"))
+  if (rows.length > 0) rows.push(detail(trText(tr, "vpn.detail.managedBy", "Managed by"), "wg-quick"))
   return rows
 }
 
+// wg-quick runs PreUp/PostUp/PreDown/PostDown as root. A profile carrying one
+// can execute arbitrary commands the user never reviewed, so it is listed but
+// refuses to connect. The shell scanner fails closed too; this is the pure
+// half used by the tests.
 function hasDangerousHooks(confText) {
   var lines = String(confText || "").split("\n")
   for (var i = 0; i < lines.length; i++) {
@@ -316,13 +387,15 @@ function parseProfileListing(raw) {
   return list
 }
 
-function wgTargets(profiles) {
+function wgTargets(profiles, tr) {
   var targets = []
   for (var i = 0; i < profiles.length; i++) {
     var profile = profiles[i]
     var detailText = profile.hasHooks
-      ? "Blocked: contains root hooks"
-      : (profile.active ? "Connected" : "WireGuard profile")
+      ? trText(tr, "vpn.target.blocked", "Blocked: contains root hooks")
+      : (profile.active
+        ? trText(tr, "vpn.target.connected", "Connected")
+        : trText(tr, "vpn.target.profile", "WireGuard profile"))
     targets.push({
       key: "profile:" + profile.name,
       name: profile.name,
@@ -344,4 +417,3 @@ function activeWgProfile(profiles) {
   }
   return null
 }
-

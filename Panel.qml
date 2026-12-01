@@ -2,102 +2,140 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import Quickshell
-import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 
+// One bar widget: the shield, its popup, and the WireGuard backend's public
+// status. The popup's content is built on first open, as every current
+// Omarchy panel does, so a closed widget costs a bar slot and a poll, not an
+// entire panel tree per monitor.
 Panel {
   id: root
   moduleName: "yeleticc.vpn"
   ipcTarget: "yeleticc.vpn"
   manageIpc: false
 
-  // "switcher" | "header" | "hero" | "toggles" | "rows"
-  property string focusSection: "rows"
-  property int rowIndex: 0
-  property int toggleIndex: 0
-  // Inside the header: 0 is the gear, 1 reconnect, 2 the master switch.
-  property int headerIndex: 2
-  // The widget's own settings, as opposed to the tool's. They replace the body
-  // rather than fold out below it: nothing in the connect list means anything
-  // while you are deciding which tools the widget should know about.
-  property bool providersOpen: false
-  // Settings start folded away: they are the part of the panel you touch once
-  // and then leave alone. Kept for the session, not per open.
-  property bool settingsExpanded: false
-  property bool cursorActive: false
-  property bool ipCopied: false
+  // The bar covers either a horizontal or a vertical edge. BarIconButton
+  // follows that itself; this is also exposed so the widget satisfies and
+  // documents the vertical-bar contract. The popup is a column either way.
+  readonly property bool vertical: bar ? bar.vertical === true : false
 
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
-  readonly property color urgent: bar ? bar.urgent : Color.urgent
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
+  readonly property color accent: Commons.Color.accent
+  readonly property color warning: Commons.Color.warning
   readonly property color dim: Qt.darker(foreground, 1.55)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
+  implicitWidth: button.implicitWidth
+  implicitHeight: button.implicitHeight
+
+  Commons.Translations {
+    id: strings
+    directory: Qt.resolvedUrl("i18n")
+  }
+
   readonly property var backend: vpn.active
-  // One tool per row, switch on the right: the whole widget setting is which
-  // of the tools on this machine it should bother with.
-  readonly property var providerRows: vpn.detectedBackends.map(function(entry) {
-    var hidden = vpn.isHidden(entry.backendId)
-    return {
-      key: "provider:" + entry.backendId,
-      backendId: entry.backendId,
-      label: entry.label,
-      detail: hidden ? "Hidden" : (entry.connected ? "Connected" : "Shown"),
-      glyph: entry.glyph,
-      hidden: hidden
-    }
-  })
-  readonly property var rows: providersOpen ? providerRows : (backend ? backend.targets : [])
-  // Tool settings, for the backends that have any. A backend without them
-  // simply has no block here.
-  readonly property var toggles: backend && backend.toggles ? backend.toggles : []
-  readonly property bool settingsAvailable: !providersOpen && toggles.length > 0
-  readonly property bool settingsVisible: settingsAvailable && settingsExpanded
-  readonly property bool switcherVisible: !providersOpen && vpn.availableBackends.length > 1
-  readonly property bool filterVisible: !providersOpen && backend !== null && backend.supportsFilter
-  readonly property bool masterSwitchVisible: backend !== null
+  readonly property bool reconnectVisible: backend !== null && backend.connected
+  readonly property bool masterVisible: backend !== null
+  // Header cursor targets: 0 is Reconnect when it is on screen, then the
+  // master switch. Without a backend the switch is gone and so is the header.
+  readonly property int masterIndex: reconnectVisible ? 1 : 0
+  readonly property int headerSize: reconnectVisible ? 2 : (masterVisible ? 1 : 0)
   readonly property bool headerHasCursor: cursorActive && focusSection === "header"
-  readonly property bool gearHasCursor: headerHasCursor && headerIndex === 0
-  readonly property bool switchHasCursor: headerHasCursor && headerIndex === 2
-  // The controller's notice outranks the backend's own line: it says why the
-  // connect now under way cannot land, which is worth more than watching it
-  // report that it is under way.
-  readonly property bool statusIsError: vpn.notice !== ""
-    || (backend !== null && ((backend.lastError !== "" && backend.actionStatus === "")
-      || backend.healthWarning !== ""))
+
+  onHeaderSizeChanged: if (headerIndex >= headerSize) headerIndex = Math.max(0, headerSize - 1)
+
+  property string focusSection: "rows"   // "header" | "rows"
+  property int headerIndex: 0
+  property int rowIndex: 0
+  property bool cursorActive: false
+  property bool ipCopied: false
+  // The row whose Remove button is asking for confirmation, or null.
+  property var deleteTarget: null
+
+  // Profiles first, then the two actions that add or open them. Keeping them
+  // in one list gives the keyboard and the pointer the same set of targets
+  // and lets the cursor land on Import as naturally as on a profile.
+  readonly property var rowItems: {
+    var items = []
+    var candidates = backend !== null ? backend.targets : []
+    for (var i = 0; i < candidates.length; i++) {
+      items.push({ kind: "target", target: candidates[i] })
+    }
+    if (backend !== null) {
+      items.push({ kind: "import" })
+      items.push({ kind: "folder" })
+    }
+    return items
+  }
+
   readonly property string statusLine: {
-    if (providersOpen) return ""
     if (vpn.notice !== "") return vpn.notice
-    if (!backend) {
-      if (vpn.detectedBackends.length > 0) return "Every VPN tool is hidden. Turn one back on with the gear."
-      return vpn.setupHint !== ""
-        ? vpn.setupHint
-        : "Drop a WireGuard *.conf in the profiles directory to use this widget."
+    if (backend === null) {
+      return vpn.setupHint !== "" ? vpn.setupHint : strings.t("vpn.setup.noTools")
     }
     if (backend.actionStatus !== "") return backend.actionStatus
     if (backend.lastError !== "") return backend.lastError
     return backend.healthWarning
   }
+  readonly property bool statusIsError: vpn.notice !== ""
+    || (backend !== null && backend.actionKey === "vpn.action.blocked")
+    || (backend !== null && backend.lastError !== "" && backend.actionStatus === "")
+    || (backend !== null && backend.healthWarning !== "")
+
+  readonly property string heroTitle: {
+    if (backend !== null && backend.activeProfile) return Model.elide(backend.activeProfile.name, 120)
+    return strings.t("vpn.title")
+  }
+  readonly property string heroMeta: {
+    if (backend === null) return strings.t("vpn.meta.noTool")
+    if (backend.connected) {
+      if (vpn.locationText !== "") return Model.format(strings.t("vpn.meta.connectedTo"), vpn.locationText)
+      return strings.t("vpn.meta.connected")
+    }
+    if (backend.profiles.length === 0) return strings.t("vpn.meta.noProfiles")
+    if (backend.busy) return strings.t("vpn.meta.working")
+    return strings.t("vpn.meta.disconnected")
+  }
+  readonly property bool heroConnected: backend !== null && backend.connected
+
+  function formatNumber(value, decimals) {
+    return Commons.I18n.formatNumber(value, decimals)
+  }
 
   function ensureCursor() {
-    if (rows.length === 0 && focusSection === "rows") {
-      if (providersOpen || !backend) focusSection = "header"
-    }
-    if (!settingsAvailable && focusSection === "hero") focusSection = "header"
-    if (!settingsVisible && focusSection === "toggles") focusSection = settingsAvailable ? "hero" : "header"
-    if (!switcherVisible && focusSection === "switcher") focusSection = "header"
-    // The master switch is gone without a backend, so the gear is all the
-    // header has left — and it is the way back from a widget with everything
-    // hidden, which is exactly when that happens.
-    if (!masterSwitchVisible) headerIndex = 0
-    else if (!reconnectButton.visible && headerIndex === 1) headerIndex = 2
+    if (headerSize === 0 && focusSection === "header") focusSection = "rows"
+    if (rowItems.length === 0 && focusSection === "rows") focusSection = "header"
+    if (headerSize === 0 && rowItems.length === 0) return
     if (headerIndex < 0) headerIndex = 0
-    if (headerIndex > 2) headerIndex = 2
-    if (rowIndex >= rows.length) rowIndex = Math.max(0, rows.length - 1)
+    if (headerIndex >= headerSize) headerIndex = Math.max(0, headerSize - 1)
     if (rowIndex < 0) rowIndex = 0
-    if (toggleIndex >= toggles.length) toggleIndex = Math.max(0, toggles.length - 1)
-    if (toggleIndex < 0) toggleIndex = 0
+    if (rowIndex >= rowItems.length) rowIndex = Math.max(0, rowItems.length - 1)
+  }
+
+  function setHeaderCursor(index) {
+    if (headerSize === 0) return
+    cursorActive = true
+    focusSection = "header"
+    headerIndex = index === undefined ? masterIndex : Math.max(0, Math.min(headerSize - 1, index))
+    if (panel.loadedContent && panel.loadedContent.panelFlick)
+      panel.loadedContent.panelFlick.contentY = 0
+  }
+
+  function stepHeader(direction) {
+    if (headerSize < 2) return
+    headerIndex = Math.max(0, Math.min(headerSize - 1, headerIndex + direction))
+  }
+
+  function setRowCursor(index) {
+    if (rowItems.length === 0) return
+    cursorActive = true
+    focusSection = "rows"
+    rowIndex = Math.max(0, Math.min(rowItems.length - 1, index))
+    scrollCursorIntoView()
   }
 
   function moveCursor(dx, dy) {
@@ -105,279 +143,156 @@ Panel {
     ensureCursor()
 
     if (dx !== 0) {
-      if (focusSection === "switcher") stepBackend(dx)
-      else if (focusSection === "header") stepHeader(dx)
+      if (focusSection === "header") stepHeader(dx)
+      else if (headerSize > 0) setHeaderCursor(masterIndex)
       return
     }
     if (dy === 0) return
 
-    // Top to bottom: header (address + master switch), backend chips, the hero
-    // that folds the settings open, those settings, rows. Each step skips
-    // whatever the current backend does not have.
     if (focusSection === "header") {
-      if (dy > 0) {
-        if (switcherVisible) setSwitcherCursor()
-        else stepBelowSwitcher()
-      }
-      return
-    }
-    if (focusSection === "switcher") {
-      if (dy < 0) setHeaderCursor()
-      else stepBelowSwitcher()
-      return
-    }
-    if (focusSection === "hero") {
-      if (dy < 0) {
-        if (switcherVisible) setSwitcherCursor()
-        else setHeaderCursor()
-      } else if (settingsVisible) setToggleCursor(0)
-      else if (rows.length > 0 || (!providersOpen && backend)) setRowCursor(0)
-      return
-    }
-    if (focusSection === "toggles") {
-      if (dy < 0 && toggleIndex === 0) {
-        setHeroCursor()
-        return
-      }
-      if (dy > 0 && toggleIndex === toggles.length - 1) {
-        if (rows.length > 0) setRowCursor(0)
-        return
-      }
-      setToggleCursor(Math.max(0, Math.min(toggles.length - 1, toggleIndex + dy)))
+      if (dy > 0 && rowItems.length > 0) setRowCursor(0)
       return
     }
     if (dy < 0 && rowIndex === 0) {
-      if (settingsVisible) setToggleCursor(toggles.length - 1)
-      else if (settingsAvailable) setHeroCursor()
-      else if (switcherVisible) setSwitcherCursor()
-      else setHeaderCursor()
+      if (headerSize > 0) setHeaderCursor(masterIndex)
       return
     }
-    rowIndex = Math.max(0, Math.min(rows.length - 1, rowIndex + dy))
-    scrollCursorIntoView()
+    if (rowIndex < rowItems.length) setRowCursor(rowIndex + dy)
   }
 
-  function stepBackend(direction) {
-    var options = vpn.availableBackends
-    if (options.length < 2) return
-
-    var current = 0
-    for (var i = 0; i < options.length; i++) {
-      if (backend && options[i].backendId === backend.backendId) current = i
-    }
-    var next = Math.max(0, Math.min(options.length - 1, current + direction))
-    selectBackend(options[next].backendId)
-  }
-
-  // The filter field belongs to the panel, not to the tool, so it does not
-  // travel with the chip. Both ends are cleared on the way across: the outgoing
-  // tool would otherwise keep a filter nothing is showing, and the field would
-  // sit there full of text the incoming list is not filtered by.
-  function selectBackend(backendId) {
-    if (root.backend) root.backend.filter = ""
-    filterField.text = ""
-    vpn.selectBackend(backendId)
-    rowIndex = 0
-    toggleIndex = 0
-    if (panelFlick) panelFlick.contentY = 0
-  }
-
-  function setSwitcherCursor() {
-    cursorActive = true
-    focusSection = switcherVisible ? "switcher" : "header"
-    if (panelFlick) panelFlick.contentY = 0
-  }
-
-  function setHeaderCursor(index) {
-    cursorActive = true
-    focusSection = "header"
-    if (index !== undefined) headerIndex = index
-    if (!masterSwitchVisible) headerIndex = 0
-    if (panelFlick) panelFlick.contentY = 0
-  }
-
-  function stepHeader(direction) {
-    if (!masterSwitchVisible) return
-    var options = reconnectButton.visible ? [0, 1, 2] : [0, 2]
-    var current = options.indexOf(headerIndex)
-    if (current < 0) current = 0
-    headerIndex = options[Math.max(0, Math.min(options.length - 1, current + direction))]
-  }
-
-  function setRowCursor(index) {
-    cursorActive = true
-    focusSection = "rows"
-    rowIndex = index
-    scrollCursorIntoView()
-  }
-
-  function stepBelowSwitcher() {
-    if (settingsAvailable) setHeroCursor()
-    else if (rows.length > 0 || (!providersOpen && backend)) setRowCursor(0)
-  }
-
-  function setHeroCursor() {
-    cursorActive = true
-    focusSection = "hero"
-    if (panelFlick) panelFlick.contentY = 0
-  }
-
-  function setToggleCursor(index) {
-    cursorActive = true
-    focusSection = "toggles"
-    toggleIndex = index
-    scrollToggleIntoView()
-  }
-
-  // Folding the settings away under the cursor would strand it on nothing, so
-  // the cursor comes back to the hero that did the folding.
-  function toggleSettings() {
-    if (!settingsAvailable) return
-    settingsExpanded = !settingsExpanded
-    if (!settingsExpanded && focusSection === "toggles") setHeroCursor()
-    else if (settingsExpanded) setHeroCursor()
-  }
-
-  // The gear and the provider rows work without a backend — they are how you
-  // get one back — so they are checked before the "nothing detected" bail.
   function activateCursor() {
     ensureCursor()
     if (focusSection === "header") {
-      if (headerIndex === 0) toggleProviders()
-      else if (headerIndex === 1 && backend) vpn.reconnectActive()
-      else if (backend) vpn.toggleActive()
+      if (reconnectVisible && headerIndex === 0) vpn.reconnectActive()
+      else vpn.toggleActive()
       return
     }
-    if (focusSection === "rows") {
-      if (rows.length > 0) {
-        activateRow(rows[rowIndex])
-      } else if (!providersOpen && backend && typeof backend.openProfilesFolder === "function") {
-        backend.openProfilesFolder()
-      }
+    var item = rowItems[rowIndex]
+    if (item) activateRow(item)
+  }
+
+  function activateRow(item) {
+    if (!item) return
+    if (item.kind === "import") {
+      if (backend !== null) backend.pickAndImport()
       return
     }
-    if (!backend) return
-    if (focusSection === "hero") toggleSettings()
-    else if (focusSection === "toggles" && toggles.length > 0) flipToggle(toggleIndex)
-  }
-
-  // A view, not a drawer: the cursor stays on the gear that opened it, which is
-  // also the way out.
-  function toggleProviders() {
-    providersOpen = !providersOpen
-    rowIndex = 0
-    toggleIndex = 0
-    if (backend) backend.filter = ""
-    filterField.text = ""
-    setHeaderCursor(0)
-  }
-
-  function toggleProvider(row) {
-    if (!row || row.backendId === undefined) return
-    var next = Model.toggleBackendId(vpn.hiddenBackendIds, row.backendId)
-    saveSetting("hiddenBackends", Model.joinBackendIds(next))
-  }
-
-  // Widget settings live in this widget's shell.json entry, the same place the
-  // Omarchy settings dialog writes them, so the two agree on the next reload.
-  function saveSetting(key, value) {
-    var next = {}
-    for (var name in settings) {
-      if (name !== "id") next[name] = settings[name]
+    if (item.kind === "folder") {
+      if (backend !== null) backend.openProfilesFolder()
+      return
     }
-    next[key] = value
-    root.settings = next
-    if (bar && bar.shell && typeof bar.shell.updateEntryInline === "function") {
-      bar.shell.updateEntryInline(root.moduleName, next)
+    if (!item.target || backend === null) return
+    if (item.target.blocked) {
+      vpn.setNotice(strings.t("vpn.action.blocked"))
+      return
     }
+    // The current row already carries traffic; connecting it again would only
+    // make wg-quick complain that the interface exists.
+    if (item.target.active || item.target.key === backend.currentKey) return
+    vpn.connectVia(backend, item.target)
   }
 
-  // Settings go straight to the backend: they change how the tool behaves, not
-  // which tunnel is up, so exclusivity has nothing to say about them.
-  function flipToggle(index) {
-    var entry = toggles[index]
-    if (!backend || !entry) return
-    backend.setToggle(entry.key, !entry.value)
+  function requestRemove(target) {
+    if (!target || backend === null || backend.busy) return
+    deleteTarget = target
+  }
+
+  function confirmDelete() {
+    var target = deleteTarget
+    deleteTarget = null
+    if (target !== null && backend !== null) backend.removeProfile(target)
+    focusKeys()
+  }
+
+  function closeDelete() {
+    deleteTarget = null
+    focusKeys()
+  }
+
+  function focusKeys() {
+    var content = panel.loadedContent
+    if (content) content.forceActiveFocus()
+  }
+
+  function rowItemAt(index) {
+    var content = panel.loadedContent
+    if (!content || !content.rowColumn) return null
+    var children = content.rowColumn.children
+    for (var i = 0; i < children.length; i++) {
+      var child = children[i]
+      if (child && child.itemIndex === index) return child
+    }
+    return null
+  }
+
+  function scrollCursorIntoView() {
+    if (focusSection !== "rows") return
+    var item = rowItemAt(rowIndex)
+    if (item) scrollIntoView(item)
+  }
+
+  function scrollIntoView(item) {
+    var content = panel.loadedContent
+    if (!content || !content.panelFlick || !item) return
+    var flick = content.panelFlick
+    Qt.callLater(function() {
+      if (!item || !flick) return
+      var margin = Style.space(6)
+      var point = item.mapToItem(flick.contentItem, 0, 0)
+      var top = point.y
+      var bottom = top + item.height
+      var viewTop = flick.contentY
+      var viewBottom = viewTop + flick.height
+      var maxY = Math.max(0, flick.contentHeight - flick.height)
+      if (top < viewTop + margin) flick.contentY = Math.max(0, top - margin)
+      else if (bottom > viewBottom - margin) flick.contentY = Math.min(maxY, bottom + margin - flick.height)
+    })
   }
 
   function copyPublicIp() {
-    if (vpn.publicIp === "") return
-    Quickshell.execDetached(["bash", "-c", "printf %s " + Util.shellQuote(vpn.publicIp) + " | wl-copy"])
+    if (vpn.publicIp === "" || vpn.ipFetching) return
+    Quickshell.execDetached(["wl-copy", vpn.publicIp])
     ipCopied = true
     ipCopiedTimer.restart()
   }
 
-  function activateRow(row) {
-    if (!row) return
-    if (providersOpen) {
-      toggleProvider(row)
-      return
+  function ipTooltip() {
+    if (ipCopied) return strings.t("vpn.ip.copied")
+    var lines = []
+    var exitKey = vpn.anyConnected ? "vpn.ip.exit" : "vpn.ip.direct"
+    lines.push(Model.format(strings.t(exitKey), vpn.publicIp !== "" ? vpn.publicIp : "—"))
+    if (vpn.locationText !== "") {
+      var location = (vpn.geoFlag !== "" ? vpn.geoFlag + " " : "") + vpn.locationText
+      lines.push(Model.format(strings.t("vpn.ip.location"), location))
     }
-    if (!backend) return
-    if (row.blocked) {
-      vpn.setNotice("Blocked: Profile contains executable root hooks (PostUp/PreUp).")
-      return
+    if (vpn.geoOrg !== "") lines.push(Model.format(strings.t("vpn.ip.network"), vpn.geoOrg))
+    if (vpn.publicIp !== "" && !vpn.ipFetching) lines.push(strings.t("vpn.ip.clickToCopy"))
+    return lines.join("\n")
+  }
+
+  onOpenedChanged: {
+    if (opened) {
+      cursorActive = false
+      rowIndex = 0
+      headerIndex = masterIndex
+      deleteTarget = null
+      focusSection = rowItems.length > 0 ? "rows" : "header"
+      vpn.refreshAll(true)
+      if (vpn.publicIp === "" && vpn.ipLookupEnabled) vpn.refreshPublicIp()
+      Qt.callLater(function() {
+        root.focusKeys()
+        if (panel.loadedContent && panel.loadedContent.panelFlick)
+          panel.loadedContent.panelFlick.contentY = 0
+      })
+    } else {
+      deleteTarget = null
     }
-    // Through the controller, never straight to the backend: picking a tunnel
-    // means the others come down first.
-    vpn.connectVia(backend, row)
-  }
-
-  function scrollCursorIntoView() {
-    if (focusSection !== "rows" || !rowColumn) return
-    if (rowIndex < 0 || rowIndex >= rowColumn.children.length) return
-    scrollIntoView(rowColumn.children[rowIndex])
-  }
-
-  function scrollToggleIntoView() {
-    if (focusSection !== "toggles" || !toggleColumn) return
-    if (toggleIndex < 0 || toggleIndex >= toggleColumn.children.length) return
-    scrollIntoView(toggleColumn.children[toggleIndex])
-  }
-
-  function scrollIntoView(item) {
-    if (!panelFlick || !item) return
-    Qt.callLater(function() {
-      if (!item) return
-      var margin = Style.space(6)
-      var point = item.mapToItem(panelFlick.contentItem, 0, 0)
-      var top = point.y
-      var bottom = top + item.height
-      var viewTop = panelFlick.contentY
-      var viewBottom = viewTop + panelFlick.height
-      var maxY = Math.max(0, panelFlick.contentHeight - panelFlick.height)
-      if (top < viewTop + margin) panelFlick.contentY = Math.max(0, top - margin)
-      else if (bottom > viewBottom - margin) panelFlick.contentY = Math.min(maxY, bottom + margin - panelFlick.height)
-    })
-  }
-
-  implicitWidth: button.implicitWidth
-  implicitHeight: button.implicitHeight
-
-  onOpenedChanged: if (opened) {
-    cursorActive = false
-    rowIndex = 0
-    toggleIndex = 0
-    headerIndex = 2
-    // The tool settings stay however you left them; this view does not. You
-    // open the panel to connect, not to reconsider which tools exist.
-    providersOpen = false
-    focusSection = "rows"
-    if (backend) backend.filter = ""
-    filterField.text = ""
-    if (panelFlick) panelFlick.contentY = 0
-    // Opening the panel re-probes for tools installed since the shell started;
-    // the background poll deliberately does not.
-    vpn.refreshAll(true)
-    // The address is fetched on connection changes, not on a timer, so a first
-    // open with nothing cached is the one other moment worth asking.
-    if (vpn.publicIp === "") vpn.refreshPublicIp()
-    Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }
 
   VpnController {
     id: vpn
     settings: root.settings
+    strings: strings
   }
 
   Timer {
@@ -387,34 +302,29 @@ Panel {
     onTriggered: root.ipCopied = false
   }
 
-  // A backend can hand back a command that only works with a human at a
-  // keyboard — wg-quick's root prompt via pkexec showing a polkit dialog.
-  // The panel gets out of the way and lets a terminal own that conversation.
-  Connections {
-    target: root.backend
-    ignoreUnknownSignals: true
-    function onAuthRequired(command) {
-      if (!root.bar) return
-      root.bar.run("omarchy-launch-floating-terminal-with-presentation " + Util.shellQuote(command))
-      root.close()
-    }
-  }
-
-  IpcHandler {
+  ShellIpc {
     target: root.ipcTarget
+
     function open(): void { root.open() }
     function close(): void { root.close() }
     function show(): void { root.open() }
     function hide(): void { root.close() }
-    function toggle(): void { root.toggle() }
-    function refresh(): string { vpn.refreshAll(true); vpn.refreshPublicIp(); return "ok" }
-    function status(): string { return vpn.barSummary }
+    function toggle(): string {
+      vpn.toggleActive()
+      return "ok"
+    }
+    function refresh(): string {
+      vpn.refreshAll(true)
+      vpn.refreshPublicIp()
+      return "ok"
+    }
+    function status(): string { return vpn.statusEnglish }
     function ip(): string { return vpn.publicIp !== "" ? vpn.publicIp : "unknown" }
     function backends(): string {
       return vpn.availableBackends.map(function(b) { return b.backendId }).join(" ")
     }
     function use(backendId: string): string {
-      root.selectBackend(backendId)
+      vpn.selectBackend(backendId)
       return vpn.active ? vpn.active.backendId : "none"
     }
     function connect(target: string): string {
@@ -424,8 +334,6 @@ Panel {
         vpn.toggleActive()
         return "ok"
       }
-      // A bare profile name is the documented shorthand, and it is the row key
-      // that spells it the same way for every target.
       var byCode = "country:" + wanted.toUpperCase()
       var targets = vpn.active.targets
       for (var i = 0; i < targets.length; i++) {
@@ -459,12 +367,16 @@ Panel {
     anchors.fill: parent
     bar: root.bar
     text: Model.GLYPH_VPN
+    active: vpn.anyConnected
+    activeColor: root.accent
     dimmed: !vpn.anyConnected
-    tooltipText: "VPN: " + vpn.barSummary
+    tooltipText: Model.format(strings.t("vpn.tooltip"), vpn.barSummary)
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.RightButton) vpn.toggleActive()
-      else if (buttonCode === Qt.MiddleButton) { vpn.refreshAll(true); vpn.refreshPublicIp() }
-      else root.toggle()
+      else if (buttonCode === Qt.MiddleButton) {
+        vpn.refreshAll(true)
+        vpn.refreshPublicIp()
+      } else root.toggle()
     }
   }
 
@@ -474,14 +386,18 @@ Panel {
     owner: root
     bar: root.bar
     open: root.opened
-    focusTarget: keyCatcher
-    contentWidth: panel.fittedContentWidth(Style.space(360))
-    contentHeight: panel.fittedContentHeight(column.implicitHeight, Style.space(560))
+    focusTarget: panel.loadedContent
+    contentWidth: panel.fittedContentWidth(Style.space(380))
+    contentHeight: panel.fittedContentHeight(panel.loadedContentHeight, Style.space(560))
 
-    PanelKeyCatcher {
+    content: PanelKeyCatcher {
       id: keyCatcher
+      implicitHeight: column.implicitHeight
       anchors.fill: parent
-      blocked: filterField.activeFocus
+      blocked: root.deleteTarget !== null
+      property alias panelFlick: panelFlick
+      property alias rowColumn: rowColumn
+
       onMoveRequested: function(dx, dy) {
         if (!root.cursorActive) { root.cursorActive = true; return }
         root.moveCursor(dx, dy)
@@ -489,16 +405,23 @@ Panel {
       onActivateRequested: if (root.cursorActive) root.activateCursor()
       onCloseRequested: root.close()
       onTabRequested: function(direction) { root.switchPanel(direction) }
-      // hjkl already drive the cursor, so filtering lives behind "/" instead of
-      // swallowing plain letters.
+      onDeleteRequested: {
+        if (!root.cursorActive || root.focusSection !== "rows") return
+        var item = root.rowItems[root.rowIndex]
+        if (item && item.kind === "target")
+          root.requestRemove(item.target)
+      }
       onTextKey: function(t) {
-        if (t === "/" && root.filterVisible) filterField.forceActiveFocus()
-        // Through the controller, for the same reason connecting is: it is the
-        // one that knows about a connect still queued behind a teardown, which
-        // is exactly what pressing this is asking to call off.
-        else if (t === "d" || t === "D") vpn.disconnectActive()
-        else if (t === "r" || t === "R") { vpn.refreshAll(true); vpn.refreshPublicIp() }
-        else if (t === "s" || t === "S") { if (root.switcherVisible) root.stepBackend(1) }
+        if (root.deleteTarget !== null) return
+        if (t === "d" || t === "D") vpn.disconnectActive()
+        else if (t === "r" || t === "R") {
+          vpn.refreshAll(true)
+          vpn.refreshPublicIp()
+        } else if (t === "i" || t === "I") {
+          if (root.backend !== null) root.backend.pickAndImport()
+        } else if (t === "o" || t === "O") {
+          if (root.backend !== null) root.backend.openProfilesFolder()
+        }
       }
 
       Flickable {
@@ -517,230 +440,156 @@ Panel {
           width: panelFlick.width
           spacing: Style.space(12)
 
-          // Status bar for the whole widget: where traffic is coming out on the
-          // left, the gear and the one master switch on the right. All of it
-          // sits above the backend chips because it describes the connection
-          // and the widget, not whichever tool is being looked at.
-          Item {
-            id: header
+          // Hero: the profile that carries traffic, its location, and the two
+          // header controls. Status only — the switch owns the toggling.
+          PanelHero {
+            id: hero
             width: parent.width
-            implicitHeight: Math.max(ipLabel.implicitHeight,
-              Math.max(gearButton.implicitHeight, masterSwitch.implicitHeight))
-            readonly property real controlsWidth: gearButton.width
-              + (reconnectButton.visible ? reconnectButton.width + Style.space(8) : 0)
-              + (masterSwitch.visible ? masterSwitch.width + Style.space(8) : 0)
-              + Style.space(12)
-
-            Item {
-              id: ipLabel
-              visible: true
-              anchors.left: parent.left
-              anchors.verticalCenter: parent.verticalCenter
-              width: Math.min(ipRow.implicitWidth + Style.space(16), parent.width - header.controlsWidth)
-              height: Math.max(ipRow.implicitHeight + Style.space(6), Style.space(26))
-
-              readonly property bool copyable: vpn.publicIp !== "" && !vpn.ipFetching
-              readonly property color badgeColor: vpn.anyConnected ? "#38bdf8" : root.dim
-              readonly property color badgeBg: vpn.anyConnected
-                ? (ipMouse.containsMouse ? Util.alpha("#38bdf8", 0.18) : Util.alpha("#38bdf8", 0.09))
-                : (ipMouse.containsMouse ? Util.alpha(root.foreground, 0.12) : Util.alpha(root.foreground, 0.06))
-
-              Rectangle {
-                anchors.fill: parent
-                radius: Style.space(4)
-                color: ipLabel.badgeBg
-                border.width: 1
-                border.color: ipMouse.containsMouse ? ipLabel.badgeColor : Util.alpha(ipLabel.badgeColor, 0.35)
-              }
-
-              Row {
-                id: ipRow
-                anchors.centerIn: parent
-                spacing: Style.space(6)
-
-                Text {
-                  id: flagOrGlobe
-                  text: vpn.geoFlag !== "" ? vpn.geoFlag : Model.GLYPH_GLOBE
-                  color: ipLabel.badgeColor
-                  font.pixelSize: vpn.geoFlag !== "" ? Style.space(13) : Style.font.bodySmall
-                  anchors.verticalCenter: parent.verticalCenter
-                }
-
-                Text {
-                  text: (vpn.ipFetching && vpn.publicIp === "")
-                    ? "Checking…"
-                    : (vpn.publicIp !== "" ? vpn.publicIp : (vpn.ipFailed ? "unavailable" : "—"))
-                  color: vpn.anyConnected ? "#38bdf8" : root.foreground
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
-                  font.weight: Font.DemiBold
-                  elide: Text.ElideRight
-                  anchors.verticalCenter: parent.verticalCenter
-                }
-              }
-
-              MouseArea {
-                id: ipMouse
-                anchors.fill: parent
-                hoverEnabled: true
-                enabled: ipLabel.copyable
-                cursorShape: Qt.PointingHandCursor
-                onClicked: root.copyPublicIp()
-              }
-
-              PanelToolTip {
-                visible: ipMouse.containsMouse && ipLabel.copyable
-                text: {
-                  if (root.ipCopied) return "Copied to clipboard!"
-                  var lines = []
-                  lines.push((vpn.anyConnected ? "VPN Exit IP: " : "Direct Public IP: ") + vpn.publicIp)
-                  if (vpn.locationText !== "") {
-                    var fullLoc = (vpn.geoFlag !== "" ? vpn.geoFlag + " " : "") + vpn.locationText
-                    if (vpn.geoRegion !== "" && vpn.locationText.indexOf(vpn.geoRegion) === -1) {
-                      fullLoc += " (" + vpn.geoRegion + ")"
-                    }
-                    lines.push("Location: " + fullLoc)
-                  }
-                  if (vpn.geoOrg !== "") {
-                    lines.push("Network: " + vpn.geoOrg)
-                  }
-                  lines.push("Click to copy")
-                  return lines.join("\n")
-                }
-                fontFamily: root.fontFamily
-              }
-            }
-
-            PanelActionButton {
-              id: gearButton
-              anchors.right: reconnectButton.visible ? reconnectButton.left : (masterSwitch.visible ? masterSwitch.left : parent.right)
-              anchors.rightMargin: (reconnectButton.visible || masterSwitch.visible) ? Style.space(8) : 0
-              anchors.verticalCenter: parent.verticalCenter
-              iconText: Model.GLYPH_COG
-              tooltipText: root.providersOpen ? "Back" : "Widget settings"
-              hasCursor: root.gearHasCursor
-              foreground: root.foreground
-              fontFamily: root.fontFamily
-              onHovered: function(on) { if (on) root.setHeaderCursor(0) }
-              onClicked: root.toggleProviders()
-            }
-
-            PanelActionButton {
-              id: reconnectButton
-              anchors.right: masterSwitch.left
-              anchors.rightMargin: Style.space(8)
-              anchors.verticalCenter: parent.verticalCenter
-              visible: root.backend !== null && root.backend.connected
-              iconText: Model.GLYPH_REFRESH
-              tooltipText: "Reconnect"
-              hasCursor: root.headerHasCursor && root.headerIndex === 1
-              foreground: root.foreground
-              fontFamily: root.fontFamily
-              onHovered: function(on) { if (on) root.setHeaderCursor(1) }
-              onClicked: vpn.reconnectActive()
-            }
-
-            ToggleSwitch {
-              id: masterSwitch
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-              visible: root.masterSwitchVisible
-              // The tool being looked at, not "anything at all". Flipping this
-              // calls toggleActive(), which acts on the selected backend — a
-              // switch reading "on" because a *different* tool is connected
-              // would take that tunnel down and bring this one up instead.
-              checked: root.backend ? root.backend.connected : false
-              busy: root.backend ? root.backend.busy : false
-              hasCursor: root.headerHasCursor && root.headerIndex === 2
-              foreground: root.foreground
-              onHovered: function(on) { if (on) root.setHeaderCursor(2) }
-              onToggled: vpn.toggleActive()
-
-              PanelToolTip {
-                visible: masterSwitch.containsMouse
-                text: masterSwitch.checked ? "Disconnect" : "Connect"
-                fontFamily: root.fontFamily
-              }
-            }
-          }
-
-          ButtonGroup {
-            id: switcher
-            visible: root.switcherVisible
-            options: vpn.switcherOptions
-            value: root.backend ? root.backend.backendId : ""
+            title: root.heroTitle
+            meta: root.heroMeta
             foreground: root.foreground
             fontFamily: root.fontFamily
-            focusable: false
-            cursorIndex: root.focusSection === "switcher" ? 0 : -1
-            onChanged: function(v) {
-              root.focusSection = "switcher"
-              root.selectBackend(v)
+            iconOpacity: root.heroConnected ? 1.0 : 0.5
+            iconComponent: Component {
+              Text {
+                textFormat: Text.PlainText
+                text: root.backend ? root.backend.glyph : Model.GLYPH_VPN
+                color: root.heroConnected ? root.accent : root.dim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.display
+              }
             }
-            onHovered: function(index, isHovered) {
-              if (isHovered) root.setSwitcherCursor()
+            trailingControl: Component {
+              Row {
+                spacing: Style.space(10)
+
+                PanelActionButton {
+                  id: reconnectButton
+                  visible: root.reconnectVisible
+                  enabled: root.backend !== null && !root.backend.busy
+                  iconText: Model.GLYPH_REFRESH
+                  tooltipText: strings.t("vpn.action.reconnect")
+                  hasCursor: root.headerHasCursor && root.headerIndex === 0
+                  foreground: root.foreground
+                  fontFamily: root.fontFamily
+                  onHovered: function(on) { if (on) root.setHeaderCursor(0) }
+                  onClicked: vpn.reconnectActive()
+                }
+
+                ToggleSwitch {
+                  id: masterSwitch
+                  visible: root.masterVisible
+                  checked: root.backend ? root.backend.connected : false
+                  busy: root.backend ? root.backend.busy : false
+                  hasCursor: root.headerHasCursor && root.headerIndex === root.masterIndex
+                  foreground: root.foreground
+                  onHovered: function(on) {
+                    if (on) root.setHeaderCursor(root.masterIndex)
+                  }
+                  onToggled: vpn.toggleActive()
+
+                  PanelToolTip {
+                    visible: masterSwitch.containsMouse
+                    text: masterSwitch.checked
+                      ? strings.t("vpn.action.disconnect")
+                      : strings.t("vpn.action.connect")
+                    fontFamily: root.fontFamily
+                  }
+                }
+              }
             }
           }
 
-          // Doubles as the settings drawer's handle when the tool has settings:
-          // the chevron is the only affordance, since a tool without any leaves
-          // the hero exactly as it was.
-          CursorSurface {
-            id: heroSurface
-            visible: !root.providersOpen
+          // The exit address is the number a VPN user actually checks, so it
+          // sits above the fold and copies in one click.
+          BorderSurface {
+            id: ipBadge
+            visible: vpn.ipLookupEnabled
             width: parent.width
-            implicitHeight: hero.implicitHeight + Style.spacing.rowPaddingX
-            hasCursor: root.cursorActive && root.focusSection === "hero"
-            foreground: root.foreground
+            implicitHeight: ipRow.implicitHeight + Style.space(16)
+            radius: Style.cornerRadius
+            color: vpn.anyConnected
+              ? (ipMouse.containsMouse ? Util.alpha(root.accent, 0.16) : Util.alpha(root.accent, 0.08))
+              : (ipMouse.containsMouse ? Util.alpha(root.foreground, 0.10) : Util.alpha(root.foreground, 0.05))
+            borderSpec: Border.flat(
+              vpn.anyConnected ? Util.alpha(root.accent, 0.34) : Util.alpha(root.foreground, 0.18),
+              Style.normalBorderWidth
+            )
 
-            PanelHero {
-              id: hero
+            readonly property bool copyable: vpn.publicIp !== "" && !vpn.ipFetching
+
+            RowLayout {
+              id: ipRow
               anchors.left: parent.left
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
-              anchors.leftMargin: Style.space(4)
-              anchors.rightMargin: Style.space(4)
-              title: root.backend ? root.backend.label : "VPN"
-              meta: root.backend ? (root.backend.connected ? "● " + root.backend.summary + " · Connected" : root.backend.summary) : "Nothing detected"
-              foreground: (root.backend && root.backend.connected) ? "#22c55e" : root.foreground
-              fontFamily: root.fontFamily
-              iconOpacity: vpn.anyConnected ? 1.0 : 0.5
-              iconComponent: Component {
-                Text {
-                  text: root.backend ? root.backend.glyph : Model.GLYPH_VPN
-                  color: vpn.anyConnected ? "#22c55e" : root.dim
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.display
-                }
+              anchors.leftMargin: Style.space(12)
+              anchors.rightMargin: Style.space(12)
+              spacing: Style.space(8)
+
+              Text {
+                textFormat: Text.PlainText
+                text: vpn.geoFlag !== "" ? vpn.geoFlag : Model.GLYPH_GLOBE
+                color: vpn.anyConnected ? root.accent : root.dim
+                font.family: root.fontFamily
+                font.pixelSize: vpn.geoFlag !== "" ? Style.space(13) : Style.font.bodySmall
+                Layout.alignment: Qt.AlignVCenter
               }
-              trailingControl: Component {
-                Text {
-                  visible: root.settingsAvailable
-                  text: root.settingsExpanded ? Model.GLYPH_CHEVRON_UP : Model.GLYPH_CHEVRON_DOWN
-                  color: root.dim
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.icon
-                }
+
+              Text {
+                textFormat: Text.PlainText
+                text: (vpn.ipFetching && vpn.publicIp === "")
+                  ? strings.t("vpn.ip.checking")
+                  : (vpn.publicIp !== "" ? vpn.publicIp : (vpn.ipFailed ? strings.t("vpn.ip.unavailable") : "—"))
+                color: vpn.anyConnected ? root.accent : root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+                font.weight: Font.DemiBold
+                elide: Text.ElideRight
+                Layout.alignment: Qt.AlignVCenter
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                visible: vpn.locationText !== ""
+                Layout.fillWidth: true
+                text: vpn.locationText
+                color: root.dim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+                elide: Text.ElideRight
+                Layout.alignment: Qt.AlignVCenter
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                visible: ipBadge.copyable
+                text: root.ipCopied ? Model.GLYPH_CHECK : Model.GLYPH_COPY
+                color: root.ipCopied ? root.accent : root.dim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.icon
+                Layout.alignment: Qt.AlignVCenter
               }
             }
 
             MouseArea {
+              id: ipMouse
               anchors.fill: parent
-              enabled: root.settingsAvailable
               hoverEnabled: true
+              enabled: ipBadge.copyable
               cursorShape: Qt.PointingHandCursor
-              onEntered: root.setHeroCursor()
-              onClicked: root.toggleSettings()
+              onClicked: root.copyPublicIp()
+            }
 
-              PanelToolTip {
-                visible: parent.containsMouse
-                text: root.settingsExpanded ? "Hide settings" : "Show settings"
-                fontFamily: root.fontFamily
-              }
+            PanelToolTip {
+              visible: ipMouse.containsMouse
+              text: root.ipTooltip()
+              fontFamily: root.fontFamily
             }
           }
 
           Text {
+            textFormat: Text.PlainText
             visible: root.statusLine !== ""
             width: parent.width
             text: root.statusLine
@@ -751,17 +600,62 @@ Panel {
           }
 
           PanelSeparator {
-            visible: !root.providersOpen && root.backend !== null && root.backend.connected
+            visible: root.backend !== null
             foreground: root.foreground
           }
 
           Column {
-            visible: !root.providersOpen && root.backend !== null && root.backend.connected
+            visible: root.backend !== null
             width: parent.width
             spacing: Style.space(10)
 
             PanelSectionHeader {
-              text: "LIVE METRICS"
+              text: strings.t("vpn.section.profiles")
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              visible: root.backend !== null && root.backend.targets.length === 0
+              width: parent.width
+              text: root.backend ? root.backend.emptyText : ""
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              horizontalAlignment: Text.AlignHCenter
+              wrapMode: Text.WordWrap
+            }
+
+            Column {
+              id: rowColumn
+              width: parent.width
+              spacing: Style.space(6)
+
+              Repeater {
+                model: root.rowItems
+                RowItem {
+                  required property var modelData
+                  required property int index
+                  width: rowColumn.width
+                  item: modelData
+                  itemIndex: index
+                }
+              }
+            }
+          }
+          PanelSeparator {
+            visible: root.heroConnected
+            foreground: root.foreground
+          }
+
+          Column {
+            visible: root.heroConnected
+            width: parent.width
+            spacing: Style.space(10)
+
+            PanelSectionHeader {
+              text: strings.t("vpn.section.metrics")
               foreground: root.foreground
               fontFamily: root.fontFamily
             }
@@ -777,328 +671,154 @@ Panel {
               StatCard {
                 width: statsGrid.cellWidth
                 iconText: Model.GLYPH_DOWNLOAD
-                accentColor: "#22c55e"
-                title: "RECEIVING"
-                value: Model.formatRate(root.backend ? root.backend.rxRate : 0)
-                subtext: "↓ " + Model.formatBytes(root.backend ? root.backend.rxBytes : 0)
+                accentColor: root.accent
+                title: strings.t("vpn.metric.receiving")
+                value: Model.formatRate(root.backend ? root.backend.rxRate : 0, root.formatNumber)
+                subtext: "↓ " + Model.formatBytes(root.backend ? root.backend.rxBytes : 0, root.formatNumber)
                 fontFamily: root.fontFamily
               }
 
               StatCard {
                 width: statsGrid.cellWidth
                 iconText: Model.GLYPH_UPLOAD
-                accentColor: "#38bdf8"
-                title: "SENDING"
-                value: Model.formatRate(root.backend ? root.backend.txRate : 0)
-                subtext: "↑ " + Model.formatBytes(root.backend ? root.backend.txBytes : 0)
+                accentColor: root.accent
+                title: strings.t("vpn.metric.sending")
+                value: Model.formatRate(root.backend ? root.backend.txRate : 0, root.formatNumber)
+                subtext: "↑ " + Model.formatBytes(root.backend ? root.backend.txBytes : 0, root.formatNumber)
                 fontFamily: root.fontFamily
               }
 
               StatCard {
                 width: statsGrid.cellWidth
                 iconText: Model.GLYPH_SPEED
-                accentColor: (root.backend && root.backend.pingInfo && root.backend.pingInfo.packetLoss > 0) ? "#ef4444" : "#f59e0b"
-                title: "LATENCY"
+                accentColor: (root.backend && root.backend.pingInfo && root.backend.pingInfo.packetLoss >= 100)
+                  ? root.urgent
+                  : ((root.backend && root.backend.pingInfo && root.backend.pingInfo.packetLoss > 0)
+                    ? root.warning : root.accent)
+                title: strings.t("vpn.metric.latency")
                 value: Model.formatLatency(root.backend ? root.backend.pingInfo : null)
-                subtext: "Loss: " + Model.formatPacketLoss(root.backend ? root.backend.pingInfo : null)
+                subtext: Model.format(strings.t("vpn.metric.loss"),
+                  Model.formatPacketLoss(root.backend ? root.backend.pingInfo : null))
                 fontFamily: root.fontFamily
               }
 
               StatCard {
                 width: statsGrid.cellWidth
                 iconText: Model.GLYPH_LOCK
-                accentColor: "#a855f7"
-                title: "TUNNEL"
-                value: (root.backend && root.backend.activeHealth && root.backend.activeHealth.defaultRoute) ? "Full Route" : "Split Route"
+                accentColor: root.accent
+                title: strings.t("vpn.metric.tunnel")
+                value: (root.backend && root.backend.activeHealth && root.backend.activeHealth.defaultRoute)
+                  ? strings.t("vpn.metric.fullRoute")
+                  : strings.t("vpn.metric.splitRoute")
                 subtext: vpn.locationText !== ""
                   ? ((vpn.geoFlag !== "" ? vpn.geoFlag + " " : "") + vpn.locationText)
-                  : ((root.backend && root.backend.endpoint !== "") ? Model.elide(root.backend.endpoint, 18) : "WireGuard")
+                  : (root.backend && root.backend.endpoint !== ""
+                    ? Model.elide(root.backend.endpoint, 24)
+                    : strings.t("vpn.metric.wireguard"))
                 fontFamily: root.fontFamily
               }
             }
-
-            Column {
-              width: parent.width
-              spacing: Style.spacing.labelGap
-
-              Repeater {
-                model: root.backend ? root.backend.details : []
-                InfoPair {
-                  required property var modelData
-                  label: modelData.label
-                  value: modelData.value
-                }
-              }
-            }
           }
 
-          PanelSeparator {
-            visible: root.settingsVisible && root.backend !== null && root.backend.details.length > 0
-            foreground: root.foreground
-          }
-
-          // Settings the tool itself owns. The switches show what it reports,
-          // so changing one from its own CLI shows up here on the next poll.
           Column {
-            id: toggleColumn
-            visible: root.settingsVisible
+            visible: root.heroConnected && root.backend !== null && root.backend.details.length > 0
             width: parent.width
-            spacing: Style.space(6)
+            spacing: Style.spacing.labelGap
 
             Repeater {
-              model: root.toggles
-              ToggleRow {
+              model: root.backend ? root.backend.details : []
+              InfoPair {
                 required property var modelData
-                required property int index
-                width: toggleColumn.width
-                entry: modelData
-                cursorIndex: index
+                width: parent.width
+                label: modelData.label
+                value: modelData.value
               }
             }
           }
 
-          PanelSeparator {
-            visible: root.providersOpen || root.backend !== null
-            foreground: root.foreground
-          }
-
-          TextField {
-            id: filterField
-            visible: root.filterVisible
-            width: parent.width
-            foreground: root.foreground
-            placeholderText: root.backend ? root.backend.filterPlaceholder : ""
-            onTextChanged: {
-              if (root.backend) root.backend.filter = text
-              root.rowIndex = 0
-              if (panelFlick) panelFlick.contentY = 0
-            }
-            Keys.onEscapePressed: {
-              text = ""
-              keyCatcher.forceActiveFocus()
-            }
-            Keys.onReturnPressed: {
-              keyCatcher.forceActiveFocus()
-              root.setRowCursor(0)
-            }
-          }
-
-          Column {
-            visible: root.providersOpen || root.backend !== null
-            width: parent.width
-            spacing: Style.space(10)
-
-            PanelSectionHeader {
-              text: {
-                if (root.providersOpen) return "PROVIDERS"
-                return root.filterVisible && root.backend && root.backend.filter !== "" ? "MATCHING" : "PROFILES"
-              }
-              foreground: root.foreground
-              fontFamily: root.fontFamily
-            }
-
-            Text {
-              visible: root.rows.length === 0 && root.providersOpen
-              width: parent.width
-              text: "No VPN tool detected on this machine."
-              color: root.dim
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.bodySmall
-              horizontalAlignment: Text.AlignHCenter
-              wrapMode: Text.WordWrap
-            }
-
-            Column {
-              visible: root.rows.length === 0 && !root.providersOpen && root.backend !== null
-              width: parent.width
-              spacing: Style.space(10)
-
-              Text {
-                width: parent.width
-                text: root.backend ? root.backend.emptyText : "No profiles found."
-                color: root.dim
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.bodySmall
-                horizontalAlignment: Text.AlignHCenter
-                wrapMode: Text.WordWrap
-              }
-
-              CursorSurface {
-                width: parent.width
-                implicitHeight: importEmptyContent.implicitHeight + Style.spacing.rowPaddingX
-                hasCursor: root.cursorActive && root.focusSection === "rows" && root.rowIndex === 0
-                foreground: root.foreground
-
-                MouseArea {
-                  anchors.fill: parent
-                  hoverEnabled: true
-                  cursorShape: Qt.PointingHandCursor
-                  onEntered: root.setRowCursor(0)
-                  onClicked: if (root.backend && typeof root.backend.pickAndImport === "function") root.backend.pickAndImport()
-                }
-
-                RowLayout {
-                  id: importEmptyContent
-                  anchors.left: parent.left
-                  anchors.right: parent.right
-                  anchors.verticalCenter: parent.verticalCenter
-                  anchors.leftMargin: Style.space(10)
-                  anchors.rightMargin: Style.space(10)
-                  spacing: Style.space(8)
-
-                  Text {
-                    text: Model.GLYPH_DOWNLOAD
-                    color: "#22c55e"
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.icon
-                    Layout.alignment: Qt.AlignVCenter
-                  }
-
-                  Text {
-                    Layout.fillWidth: true
-                    text: "Select & Import Profile (.conf)"
-                    color: root.foreground
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.body
-                    elide: Text.ElideRight
-                  }
-                }
-              }
-
-              CursorSurface {
-                width: parent.width
-                implicitHeight: openDirContent.implicitHeight + Style.spacing.rowPaddingX
-                hasCursor: root.cursorActive && root.focusSection === "rows" && root.rowIndex === 1
-                foreground: root.foreground
-
-                MouseArea {
-                  anchors.fill: parent
-                  hoverEnabled: true
-                  cursorShape: Qt.PointingHandCursor
-                  onEntered: root.setRowCursor(1)
-                  onClicked: if (root.backend && typeof root.backend.openProfilesFolder === "function") root.backend.openProfilesFolder()
-                }
-
-                RowLayout {
-                  id: openDirContent
-                  anchors.left: parent.left
-                  anchors.right: parent.right
-                  anchors.verticalCenter: parent.verticalCenter
-                  anchors.leftMargin: Style.space(10)
-                  anchors.rightMargin: Style.space(10)
-                  spacing: Style.space(8)
-
-                  Text {
-                    text: Model.GLYPH_FOLDER
-                    color: root.foreground
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.icon
-                    Layout.alignment: Qt.AlignVCenter
-                  }
-
-                  Text {
-                    Layout.fillWidth: true
-                    text: "Open Profiles Directory"
-                    color: root.foreground
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.body
-                    elide: Text.ElideRight
-                  }
-                }
-              }
-            }
-
-            Column {
-              id: rowColumn
-              width: parent.width
-              spacing: Style.space(6)
-
-              Repeater {
-                model: root.rows
-                TargetRow {
-                  required property var modelData
-                  required property int index
-                  width: rowColumn.width
-                  row: modelData
-                  cursorIndex: index
-                }
-              }
-
-              CursorSurface {
-                visible: root.rows.length > 0 && !root.providersOpen && root.backend !== null
-                width: parent.width
-                implicitHeight: importMoreContent.implicitHeight + Style.spacing.rowPaddingX
-                foreground: root.foreground
-
-                MouseArea {
-                  anchors.fill: parent
-                  hoverEnabled: true
-                  cursorShape: Qt.PointingHandCursor
-                  onClicked: if (root.backend && typeof root.backend.pickAndImport === "function") root.backend.pickAndImport()
-                }
-
-                RowLayout {
-                  id: importMoreContent
-                  anchors.left: parent.left
-                  anchors.right: parent.right
-                  anchors.verticalCenter: parent.verticalCenter
-                  anchors.leftMargin: Style.space(10)
-                  anchors.rightMargin: Style.space(10)
-                  spacing: Style.space(8)
-
-                  Text {
-                    text: Model.GLYPH_DOWNLOAD
-                    color: root.dim
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.icon
-                    Layout.alignment: Qt.AlignVCenter
-                  }
-
-                  Text {
-                    Layout.fillWidth: true
-                    text: "Import Another Profile (.conf)"
-                    color: root.dim
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.bodySmall
-                    elide: Text.ElideRight
-                  }
-                }
-            }
-          }
         }
+      }
+
+      ConfirmDialog {
+        id: deleteConfirm
+        anchors.fill: parent
+        z: 20
+        opened: root.deleteTarget !== null
+        message: {
+          var name = root.deleteTarget ? Model.elide(root.deleteTarget.label || root.deleteTarget.name, 120) : ""
+          var active = root.deleteTarget && root.deleteTarget.active === true
+          var key = active ? "vpn.confirm.removeActive" : "vpn.confirm.remove"
+          return Model.format(strings.t(key), name)
+        }
+        cancelText: strings.t("common.cancel")
+        confirmText: strings.t("common.delete")
+        foreground: root.foreground
+        background: Commons.Color.popups.background
+        fontFamily: root.fontFamily
+        onOpenedChanged: {
+          // Delete then Return removes, as in every other confirmation; start
+          // on the destructive action, not on a no-op Cancel.
+          selectedIndex = 1
+          if (opened) forceActiveFocus()
+          else root.focusKeys()
+        }
+        Keys.onPressed: function(event) {
+          handleKey(event)
+          event.accepted = true
+        }
+        onCanceled: root.closeDelete()
+        onConfirmed: root.confirmDelete()
       }
     }
   }
 
-  component TargetRow: CursorSurface {
-    id: targetRow
-    property var row: null
-    property int cursorIndex: 0
-    // A provider row is the same row with a switch where the check mark goes:
-    // it says whether the widget uses that tool, not whether it is connected.
-    readonly property bool isProvider: row !== null && row.hidden !== undefined
-    // A hidden tool reads as switched off rather than as a row you could pick.
-    readonly property bool rowMuted: isProvider && row.hidden === true
-    readonly property bool isCurrent: !isProvider
-      && root.backend !== null
-      && row
-      && row.key === root.backend.currentKey
+  component RowItem: CursorSurface {
+    id: rowItem
+    property var item: null
+    property int itemIndex: 0
 
-    hasCursor: root.cursorActive && root.focusSection === "rows" && root.rowIndex === cursorIndex
+    readonly property bool isTarget: item !== null && item.kind === "target"
+    readonly property var target: isTarget ? item.target : null
+    readonly property bool isCurrent: isTarget && target !== null
+      && root.backend !== null && root.backend.currentKey !== ""
+      && target.key === root.backend.currentKey
+    readonly property bool blocked: isTarget && target.blocked === true
+
+    readonly property string label: {
+      if (!isTarget) return item && item.kind === "folder"
+        ? strings.t("vpn.action.openFolder")
+        : strings.t("vpn.action.import")
+      return Model.elide(target.label, 120)
+    }
+    readonly property string detailText: {
+      if (!isTarget) return item && item.kind === "folder"
+        ? strings.t("vpn.action.openFolderDetail")
+        : strings.t("vpn.action.importDetail")
+      return target.detail
+    }
+    readonly property string rowGlyph: {
+      if (!isTarget) return item && item.kind === "folder" ? Model.GLYPH_FOLDER : Model.GLYPH_DOWNLOAD
+      return target.glyph
+    }
+    readonly property color rowColor: blocked
+      ? root.urgent
+      : (isCurrent ? root.accent : root.foreground)
+
+    hasCursor: root.cursorActive && root.focusSection === "rows" && root.rowIndex === itemIndex
     current: isCurrent
     foreground: root.foreground
-
-    implicitHeight: rowContent.implicitHeight + Style.spacing.rowPaddingX
+    implicitHeight: rowLayout.implicitHeight + Style.spacing.rowPaddingX
 
     MouseArea {
       anchors.fill: parent
       hoverEnabled: true
       cursorShape: Qt.PointingHandCursor
-      onEntered: root.setRowCursor(targetRow.cursorIndex)
-      onClicked: root.activateRow(targetRow.row)
+      onEntered: root.setRowCursor(rowItem.itemIndex)
+      onClicked: root.activateRow(rowItem.item)
     }
 
     RowLayout {
+      id: rowLayout
       anchors.left: parent.left
       anchors.right: parent.right
       anchors.verticalCenter: parent.verticalCenter
@@ -1107,33 +827,35 @@ Panel {
       spacing: Style.space(8)
 
       Text {
-        text: targetRow.row ? targetRow.row.glyph : ""
-        color: targetRow.isCurrent ? "#22c55e" : (targetRow.rowMuted ? root.dim : root.foreground)
+        textFormat: Text.PlainText
+        text: rowItem.rowGlyph
+        color: rowItem.rowColor
         font.family: root.fontFamily
         font.pixelSize: Style.font.icon
         Layout.alignment: Qt.AlignVCenter
       }
 
       ColumnLayout {
-        id: rowContent
         Layout.fillWidth: true
         spacing: Style.space(1)
 
         Text {
+          textFormat: Text.PlainText
           Layout.fillWidth: true
-          text: targetRow.row ? targetRow.row.label : ""
-          color: targetRow.isCurrent ? "#22c55e" : (targetRow.rowMuted ? root.dim : root.foreground)
+          text: rowItem.label
+          color: rowItem.rowColor
           font.family: root.fontFamily
           font.pixelSize: Style.font.body
-          font.weight: targetRow.isCurrent ? Font.DemiBold : Font.Normal
+          font.weight: rowItem.isCurrent ? Font.DemiBold : Font.Normal
           elide: Text.ElideRight
         }
 
         Text {
+          textFormat: Text.PlainText
           Layout.fillWidth: true
-          visible: targetRow.row && targetRow.row.detail !== ""
-          text: targetRow.row ? targetRow.row.detail : ""
-          color: targetRow.isCurrent ? "#22c55e" : root.dim
+          visible: rowItem.detailText !== ""
+          text: rowItem.detailText
+          color: rowItem.blocked ? root.urgent : (rowItem.isCurrent ? root.accent : root.dim)
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
           elide: Text.ElideRight
@@ -1141,159 +863,77 @@ Panel {
       }
 
       Text {
-        visible: targetRow.isCurrent
+        textFormat: Text.PlainText
+        visible: rowItem.isCurrent
         text: Model.GLYPH_CHECK
-        color: "#22c55e"
+        color: root.accent
         font.family: root.fontFamily
         font.pixelSize: Style.font.icon
         Layout.alignment: Qt.AlignVCenter
       }
 
-      Rectangle {
-        visible: !targetRow.isProvider && root.backend && typeof root.backend.removeProfile === "function"
-        width: Style.space(24)
-        height: Style.space(24)
-        radius: Style.space(4)
-        color: deleteMouse.containsMouse ? Util.alpha(root.urgent, 0.18) : "transparent"
-        Layout.alignment: Qt.AlignVCenter
-        z: 10
-
-        Text {
-          anchors.centerIn: parent
-          text: Model.GLYPH_TRASH
-          color: deleteMouse.containsMouse ? root.urgent : root.dim
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.caption
-        }
-
-        MouseArea {
-          id: deleteMouse
-          anchors.fill: parent
-          hoverEnabled: true
-          cursorShape: Qt.PointingHandCursor
-          onClicked: function(mouse) {
-            mouse.accepted = true
-            var row = targetRow.row
-            if (row && (row.name || row.label)) {
-              root.backend.removeProfile(row.name || row.label)
-            }
-          }
-        }
-      }
-
-      ToggleSwitch {
-        visible: targetRow.isProvider
-        checked: targetRow.isProvider && !targetRow.row.hidden
+      PanelActionButton {
+        visible: rowItem.isTarget
+        iconText: Model.GLYPH_TRASH
+        tooltipText: strings.t("vpn.action.remove")
+        hoverColor: root.urgent
         foreground: root.foreground
-        interactive: false
+        enabled: root.backend !== null && !root.backend.busy
         Layout.alignment: Qt.AlignVCenter
+        onClicked: root.requestRemove(rowItem.target)
       }
     }
   }
 
-  component ToggleRow: CursorSurface {
-    id: toggleRow
-    property var entry: null
-    property int cursorIndex: 0
-
-    hasCursor: root.cursorActive && root.focusSection === "toggles" && root.toggleIndex === cursorIndex
-    foreground: root.foreground
-
-    implicitHeight: toggleContent.implicitHeight + Style.spacing.rowPaddingX
-
-    MouseArea {
-      anchors.fill: parent
-      hoverEnabled: true
-      cursorShape: Qt.PointingHandCursor
-      onEntered: root.setToggleCursor(toggleRow.cursorIndex)
-      onClicked: root.flipToggle(toggleRow.cursorIndex)
-    }
-
-    RowLayout {
-      anchors.left: parent.left
-      anchors.right: parent.right
-      anchors.verticalCenter: parent.verticalCenter
-      anchors.leftMargin: Style.space(10)
-      anchors.rightMargin: Style.space(10)
-      spacing: Style.space(8)
-
-      ColumnLayout {
-        id: toggleContent
-        Layout.fillWidth: true
-        spacing: Style.space(1)
-
-        Text {
-          Layout.fillWidth: true
-          text: toggleRow.entry ? toggleRow.entry.label : ""
-          color: root.foreground
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.body
-          elide: Text.ElideRight
-        }
-
-        Text {
-          Layout.fillWidth: true
-          visible: toggleRow.entry && toggleRow.entry.detail !== ""
-          text: toggleRow.entry ? toggleRow.entry.detail : ""
-          color: root.dim
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.caption
-          elide: Text.ElideRight
-        }
-      }
-
-      ToggleSwitch {
-        checked: toggleRow.entry ? toggleRow.entry.value : false
-        busy: toggleRow.entry ? toggleRow.entry.busy === true : false
-        foreground: root.foreground
-        // The row owns the click and the cursor ring; a switch that owned them
-        // too would read as a second target inside the first.
-        interactive: false
-        Layout.alignment: Qt.AlignVCenter
-      }
-    }
-  }
-
-  component InfoPair: Row {
+  component InfoPair: RowLayout {
+    id: infoPair
     property string label: ""
     property string value: ""
 
-    width: parent.width
+    width: parent ? parent.width : implicitWidth
     spacing: Style.space(8)
 
-    InfoLabel { text: label }
-    Item { width: Math.max(0, parent.width - parent.children[0].implicitWidth - parent.children[2].implicitWidth - parent.spacing * 2); height: 1 }
-    InfoValue { text: value }
+    Text {
+      textFormat: Text.PlainText
+      text: infoPair.label
+      color: root.foreground
+      opacity: 0.6
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.bodySmall
+      Layout.alignment: Qt.AlignTop
+    }
+
+    Item {
+      Layout.fillWidth: true
+      implicitHeight: 1
+    }
+
+    Text {
+      textFormat: Text.PlainText
+      text: infoPair.value
+      color: root.foreground
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.bodySmall
+      elide: Text.ElideRight
+      horizontalAlignment: Text.AlignRight
+      Layout.maximumWidth: Math.max(Style.space(140), parent.width * 0.62)
+      Layout.alignment: Qt.AlignTop
+    }
   }
 
-  component InfoLabel: Text {
-    color: root.foreground
-    opacity: 0.6
-    font.family: root.fontFamily
-    font.pixelSize: Style.font.bodySmall
-  }
-
-  component InfoValue: Text {
-    color: root.foreground
-    font.family: root.fontFamily
-    font.pixelSize: Style.font.bodySmall
-    elide: Text.ElideRight
-  }
-
-  component StatCard: Rectangle {
+  component StatCard: BorderSurface {
     id: statCard
     property string iconText: ""
-    property color accentColor: "#38bdf8"
+    property color accentColor: root.accent
     property string title: ""
     property string value: ""
     property string subtext: ""
-    property string fontFamily: ""
+    property string fontFamily: root.fontFamily
 
     implicitHeight: cardLayout.implicitHeight + Style.space(16)
-    radius: Style.space(6)
+    radius: Style.cornerRadius
     color: Util.alpha(accentColor, 0.08)
-    border.width: 1
-    border.color: Util.alpha(accentColor, 0.26)
+    borderSpec: Border.flat(Util.alpha(accentColor, 0.26), Style.normalBorderWidth)
 
     Column {
       id: cardLayout
@@ -1306,14 +946,18 @@ Panel {
 
       Row {
         spacing: Style.space(5)
+
         Text {
+          textFormat: Text.PlainText
           text: statCard.iconText
           color: statCard.accentColor
           font.family: statCard.fontFamily
           font.pixelSize: Style.font.icon
           anchors.verticalCenter: parent.verticalCenter
         }
+
         Text {
+          textFormat: Text.PlainText
           text: statCard.title
           color: statCard.accentColor
           font.family: statCard.fontFamily
@@ -1325,6 +969,7 @@ Panel {
       }
 
       Text {
+        textFormat: Text.PlainText
         width: parent.width
         text: statCard.value
         color: root.foreground
@@ -1335,6 +980,7 @@ Panel {
       }
 
       Text {
+        textFormat: Text.PlainText
         width: parent.width
         text: statCard.subtext
         color: root.dim
@@ -1344,5 +990,4 @@ Panel {
       }
     }
   }
-}
 }
