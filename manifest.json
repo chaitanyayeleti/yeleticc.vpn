@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "yeleticc.vpn",
   "name": "VPN",
-  "version": "1.2.4",
+  "version": "1.3.0",
   "author": "yeleticc",
   "license": "MIT",
-  "description": "WireGuard status, tunnel health, reconnecting, and switching in the Omarchy bar, driven by wg-quick over the profiles in ~/.config/omarchy/vpn/profiles/.",
+  "description": "WireGuard status, exit address, tunnel health, reconnecting, and switching in the Omarchy bar, driven by wg-quick over the profiles in ~/.config/omarchy/vpn/profiles/.",
   "kinds": [
     "bar-widget"
   ],
@@ -14,13 +14,15 @@
   },
   "barWidget": {
     "displayName": "VPN",
-    "description": "Connects and disconnects WireGuard profiles from ~/.config/omarchy/vpn/profiles/ using wg-quick, and shows the public IP while a tunnel is up.",
+    "description": "Connects and disconnects WireGuard profiles from ~/.config/omarchy/vpn/profiles/ using wg-quick, shows the public IP and tunnel health, and imports .conf files through the desktop portal.",
     "category": "Network",
     "allowMultiple": false,
     "defaultSection": "right",
     "defaults": {
       "refreshIntervalSec": 15,
-      "profilesDir": "~/.config/omarchy/vpn/profiles"
+      "profilesDir": "~/.config/omarchy/vpn/profiles",
+      "lookupPublicIp": true,
+      "notifications": true
     },
     "schema": [
       {
@@ -38,6 +40,20 @@
         "label": "Profiles directory",
         "defaultValue": "~/.config/omarchy/vpn/profiles",
         "description": "Directory holding *.conf WireGuard profiles. ~ is expanded to the home directory."
+      },
+      {
+        "key": "lookupPublicIp",
+        "type": "boolean",
+        "label": "Look up the public IP",
+        "defaultValue": true,
+        "description": "Ask ipinfo.io for the exit address, city and network when a tunnel changes. Turning this off keeps the widget entirely local."
+      },
+      {
+        "key": "notifications",
+        "type": "boolean",
+        "label": "Connection notifications",
+        "defaultValue": true,
+        "description": "Show a desktop notification when a tunnel connects or disconnects."
       }
     ]
   }

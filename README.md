@@ -1,176 +1,220 @@
-# WireGuard VPN Plugin for Omarchy (`yeleticc.vpn`)
+# WireGuard VPN for Omarchy (`yeleticc.vpn`)
 
-A modern, native WireGuard VPN widget and management panel for the **Omarchy Desktop Shell**.
+A native WireGuard VPN widget and management panel for the **Omarchy 4.6+ shell**.
 
-![Omarchy Plugin](https://img.shields.io/badge/Omarchy-Quattro%20Plugin-blue?style=flat-square)
-![Version](https://img.shields.io/badge/Version-1.2.4-indigo?style=flat-square)
-![Tests](https://img.shields.io/badge/Tests-24%20passed-brightgreen?style=flat-square)
+![Omarchy Plugin](https://img.shields.io/badge/Omarchy-4.6%2B-blue?style=flat-square)
+![Version](https://img.shields.io/badge/Version-1.3.0-indigo?style=flat-square)
+![Tests](https://img.shields.io/badge/Tests-30%20passed-brightgreen?style=flat-square)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg?style=flat-square)
 ![Category: Network](https://img.shields.io/badge/Category-Network-orange?style=flat-square)
 
 <p align="center">
-  <img src="assets/preview.png" width="360" alt="WireGuard VPN Live Metrics" />
-  &nbsp;&nbsp;
-  <img src="assets/preview-profiles.png" width="360" alt="WireGuard Profiles List" />
+  <img src="preview.png" width="380" alt="WireGuard VPN panel" />
 </p>
 
 ---
 
 ## Features
 
-- **⚡ Fast Tunnel Switching**: Seamlessly connect, disconnect, and switch between WireGuard profiles (`*.conf`) located in `~/.config/omarchy/vpn/profiles/`.
-- **🌐 Dynamic Public IP & Geolocation**:
-  - Displays exit IP address, **Country Flag Emoji** (e.g. 🇨🇦, 🇺🇸, 🇩🇪), City, and ISP / Network provider.
-  - One-click copy to clipboard (`wl-copy`) with instant feedback.
-  - Automatically updates on profile connect, switch, or disconnect.
-- **📊 2×2 Live Metric Cards**:
-  - **RECEIVING**: Real-time incoming throughput (`KiB/s`, `MiB/s`) and session totals.
-  - **SENDING**: Real-time outgoing throughput and session totals.
-  - **LATENCY**: Polled round-trip ping time (`ms`) and packet loss percentage.
-  - **TUNNEL HEALTH**: Default route validation (`0.0.0.0/0`), location, and endpoint address.
-- **🔔 Native Omarchy Notifications**: Instant desktop notifications powered by `omarchy-notification-send` with active theme styling, Nerd Font glyphs, and click-to-open interaction.
-- **🚀 Zero-Fork Telemetry**: Pure Bash built-in stream processing eliminating 90% of subprocess forks for ultra-lightweight CPU footprint.
-- **🎨 Omarchy Theme Integration**: Seamlessly follows the active Omarchy theme colors, typography, and borders with zero hardcoded styling.
-- **📂 Empty State Handling**: Prompts with an interactive `"Open Profiles Directory"` button when no configurations exist.
-- **⌨️ Keyboard Accessible**: Full vim-style navigation (`j`/`k`, `h`/`l`, `/`, `d`, `r`, `Enter`, `Esc`).
-- **🤖 IPC CLI Control**: Full command-line and keybinding integration via `omarchy-shell`.
+- **One-click tunnel switching** between the WireGuard profiles in `~/.config/omarchy/vpn/profiles/`, through `wg-quick`.
+- **Exit address and location** — the public IP, country flag, city and network provider, with click-to-copy.
+- **Live tunnel metrics** — receiving and sending rates, session totals, latency, packet loss, endpoint and route health.
+- **Connection notifications** from `omarchy-notification-send`; clicking one opens the panel.
+- **Native Omarchy look** — the panel follows the active theme, typography, corner shape, motion and light/dark contrast.
+- **Translated UI** through a local catalog, following the language selected under Setup > Region > Language.
+- **Keyboard and mouse parity** — every row and action is reachable both ways.
+- **Native profile import** through Omarchy's desktop-portal file chooser, then stored with `0600` permissions.
+- **Confirmation before deletion**, and an active tunnel is brought down before its profile file is removed.
+- **Root-hook protection** — profiles containing `PreUp`, `PostUp`, `PreDown` or `PostDown` are listed but refused, because `wg-quick` would run them as root.
+- **Private by default** — the optional IP lookup can be turned off; with it off the widget makes no network requests of its own.
+- **IPC control** through `omarchy-shell`, including connect, disconnect, status and refresh.
 
 ---
 
 ## Requirements
 
-Ensure `wireguard-tools` and `curl` are installed on your system:
+- **Omarchy 4.6 or newer** (the Quattro shell).
+- **`wireguard-tools`** — provides `wg` and `wg-quick`.
+- **`curl`** — only used when the public-IP lookup is enabled.
 
-```bash
-# Arch Linux / Omarchy
-sudo pacman -S wireguard-tools curl
-```
+Install those two packages from the Arch repositories with Omarchy's package manager if they are not already present. The plugin does not install or upgrade system packages itself.
+
+Connecting and disconnecting need root. The plugin uses `pkexec`, which shows Omarchy's polkit dialog. If the machine already has a passwordless `sudo` rule for `wg-quick`, the startup probe finds it and later actions run without a prompt.
 
 ---
 
 ## Installation
 
-### Via Omarchy Marketplace
-1. Open the Omarchy Menu ➔ **Setup** ➔ **Plugins**.
-2. Search for **VPN** (`yeleticc.vpn`) and click **Enable**.
+### Omarchy Marketplace
 
-### Manual Installation
-Clone this repository directly into your Omarchy plugins directory:
+Open the Omarchy Menu → **Setup** → **Plugins**, search for **VPN**, and enable it.
+
+### From the repository
 
 ```bash
-git clone https://github.com/chaitanyayeleti/yeleticc.vpn.git ~/.config/omarchy/plugins/yeleticc.vpn
-omarchy-shell shell rescanPlugins
+omarchy plugin add https://github.com/chaitanyayeleti/yeleticc.vpn.git --enable
 ```
 
-Add `"yeleticc.vpn"` to your `~/.config/omarchy/shell.json` in the `bar.layout.right` section:
+If the widget was installed but is not on the bar yet:
 
-```json
-{
-  "id": "yeleticc.vpn"
-}
+```bash
+omarchy bar put yeleticc.vpn --section right
 ```
+
+The current Omarchy install command follows the repository's `main` branch; the marketplace keeps a verified snapshot for the exact listed commit.
 
 ---
 
-## Uninstallation / Removal
-
-### Via Omarchy Marketplace
-1. Open the Omarchy Menu ➔ **Setup** ➔ **Plugins**.
-2. Locate **VPN** (`yeleticc.vpn`) and click **Disable** or **Uninstall**.
-
-### Manual Removal
-To completely remove the plugin from your system:
+## Removal
 
 ```bash
-# 1. Remove the plugin directory
-rm -rf ~/.config/omarchy/plugins/yeleticc.vpn
-
-# 2. Rescan plugins to update the running shell
-omarchy-shell shell rescanPlugins
+omarchy plugin remove yeleticc.vpn
 ```
 
-*(Optional: Remove `"yeleticc.vpn"` from your `~/.config/omarchy/shell.json` if you added it manually).*
+Your profiles in `~/.config/omarchy/vpn/profiles/` are left untouched; remove them yourself if you also want to delete the configuration. Removing the package with `wireguard-tools` is a separate system decision and is never done by the plugin.
 
 ---
 
-## Profiles Setup
+## Profiles
 
-Place your WireGuard configuration files (`*.conf`) into:
-```bash
+Place WireGuard configuration files directly in:
+
+```text
 ~/.config/omarchy/vpn/profiles/
 ```
 
-Example (`minipc_canada.conf`):
+The interface name is the file's basename, so `minipc_canada.conf` brings up `minipc_canada`. A minimal profile looks like this:
+
 ```ini
 [Interface]
-PrivateKey = <YourPrivateKey>
+PrivateKey = <your private key>
 Address = 10.0.0.2/24
 DNS = 1.1.1.1
 
 [Peer]
-PublicKey = <ServerPublicKey>
-Endpoint = 195.242.214.130:51820
+PublicKey = <server public key>
+Endpoint = 198.51.100.10:51820
 AllowedIPs = 0.0.0.0/0
 ```
 
+Use **Select & Import Profile** in the panel to copy a `.conf` in through the desktop portal. The plugin:
+
+- rejects files that are not `.conf`, empty, or larger than 64 KiB;
+- refuses to overwrite an existing profile with the same name;
+- creates the profiles directory as `0700` when it owns it;
+- stores the imported file as `0600`.
+
+Profiles may also be managed by hand. The panel polls `wg show interfaces`, which needs no root, so its status stays in sync with changes made in a terminal.
+
 ---
 
-## Keyboard Shortcuts
+## Settings
 
-When the panel is open:
+Settings live in the widget's `shell.json` entry and are editable under **Setup → Plugins → VPN**:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `refreshIntervalSec` | `15` | Local status poll interval, 5–600 seconds. |
+| `profilesDir` | `~/.config/omarchy/vpn/profiles` | Directory holding `*.conf` profiles. `~` expands to your home directory. |
+| `lookupPublicIp` | `true` | Ask `ipinfo.io` for the exit address, city and network when the tunnel changes. Turn it off to keep the widget entirely local. |
+| `notifications` | `true` | Desktop notification when a tunnel connects or disconnects. |
+
+The lookup is never periodic. It runs when the tunnel changes, when you press **Reconnect**, and when the panel is opened with no cached address. Local status polling only reads `wg` and `/sys`; it makes no network request.
+
+---
+
+## Keyboard and Mouse
 
 | Key | Action |
-| :--- | :--- |
-| `j` / `↓` | Move down through profiles and buttons |
-| `k` / `↑` | Move up through profiles and buttons |
-| `h` / `l` | Step between sections / chips |
-| `/` | Focus instant profile search filter |
-| `d` / `D` | Disconnect active tunnel |
-| `r` / `R` | Force refresh and re-detect |
-| `Enter` / `Space` | Activate selected profile or action |
-| `Esc` | Close panel |
+| --- | --- |
+| `j` / `↓` | Move down through profiles and actions |
+| `k` / `↑` | Move up |
+| `h` / `l` | Move between Reconnect and the master switch |
+| `Enter` / `Space` | Activate the selected profile or action |
+| `d` | Disconnect the active tunnel |
+| `r` | Refresh status and the public address |
+| `i` | Import a profile |
+| `o` | Open the profiles directory |
+| `x` / `Delete` | Remove the selected profile, after confirmation |
+| `Esc` | Close the panel |
+
+On the bar icon: left click opens the panel, right click toggles the tunnel, and middle click refreshes. Click the address badge to copy the public IP.
 
 ---
 
-## IPC Commands
+## IPC
 
-You can interact with the plugin directly from the terminal or keybindings using `omarchy-shell`:
+```bash
+omarchy-shell yeleticc.vpn status
+omarchy-shell yeleticc.vpn ip
+omarchy-shell yeleticc.vpn toggle
+omarchy-shell yeleticc.vpn quickconnect
+omarchy-shell yeleticc.vpn connect <profile>
+omarchy-shell yeleticc.vpn disconnect
+omarchy-shell yeleticc.vpn open
+omarchy-shell yeleticc.vpn close
+omarchy-shell yeleticc.vpn refresh
+omarchy-shell yeleticc.vpn backends
+```
 
-| Command | Action |
-| :--- | :--- |
-| `omarchy-shell yeleticc.vpn status` | Print current connection status |
-| `omarchy-shell yeleticc.vpn ip` | Print current public IP |
-| `omarchy-shell yeleticc.vpn toggle` | Toggle active connection |
-| `omarchy-shell yeleticc.vpn connect <profile>` | Connect to a specific profile |
-| `omarchy-shell yeleticc.vpn disconnect` | Disconnect active tunnel |
-| `omarchy-shell yeleticc.vpn open` | Open the VPN panel |
-| `omarchy-shell yeleticc.vpn refresh` | Force a refresh cycle |
+`status` and `ip` print plain text for scripts. `toggle` toggles the connection; use `open` or `close` for the panel. `connect` matches a profile's file name, row key or label, and refuses blocked profiles.
+
+---
+
+## Security Notes
+
+- The widget runs inside Omarchy's long-lived shell process. It treats profile names, endpoint strings, IP-geolocation fields and command output as untrusted: every dynamic `Text` is `PlainText`, and strings are bounded before display.
+- A profile with root hooks is blocked before any elevated command runs. The scanner fails closed: a file it cannot read is treated as unsafe.
+- `wg-quick` commands run as root through `pkexec` (or passwordless `sudo` when already configured for `wg-quick`). No command is built by interpolating untrusted text without shell quoting.
+- The IP lookup is a fixed HTTPS request to `ipinfo.io`, with a timeout, a response-size cap, a no-downgrade protocol policy, and strict address validation. It is optional.
+- The desktop portal owns the import dialog; the plugin never reads a path the user did not choose.
+- Removing a profile asks first. An active tunnel is disconnected before its configuration file is deleted, so `wg-quick` still has the file it needs for teardown.
+
+---
+
+## Development
+
+```bash
+node tests/run.js        # pure model tests
+tests/lint.sh            # Qt 6.12 qmllint with Omarchy's checks
+omarchy plugin validate . # manifest, entry point and layout checks
+omarchy agent look plugin . --out /tmp/vpn.png
+```
+
+The panel content is built on first open (`KeyboardPanel.content`), so the closed widget only owns the bar icon and the status poll.
 
 ---
 
 ## Changelog
 
-### **v1.2.4**
-- **🔑 Silent Connect With Passwordless Sudo**: Added a one-time startup probe (`sudo -n wg-quick --help`) that detects a NOPASSWD sudoers rule for `wg-quick`; when available, connect / disconnect / reconnect run silently via `sudo -n wg-quick` instead of raising the polkit password dialog every time. Machines without passwordless sudo keep the existing `pkexec` flow unchanged. *(PR [#1](https://github.com/chaitanyayeleti/yeleticc.vpn/pull/1) by [@Rombond](https://github.com/Rombond))*
+### 1.3.0
 
-### **v1.2.3**
-- **📥 Native Graphical Profile Import**: Added 1-click profile selection using a native, theme-synced graphical file dialog with full filesystem navigation.
-- **🛡️ Auto-Permission Security**: Automatically sets `chmod 0600` on imported `.conf` files and enforces `chmod 0700` on `~/.config/omarchy/vpn/profiles/`.
-- **🗑️ 1-Click Profile Removal**: Dedicated trash button (`󰆴`) on profile rows with auto-disconnect safety before file deletion.
-- **🔔 Fixed Double / Contradictory Notifications**: Fixed the intermediate state race where `"VPN Connected: Not connected"` was fired on connect, and added 800ms debounce to suppress spurious disconnect toasts during tunnel handovers.
-- **🧹 Codebase Optimization**: Cleaned up dead functions, fixed master switch cursor indexing (`root.setHeaderCursor(2)`), and added fail-closed checks for hook scanner errors.
+- Rebuilt for the current Omarchy 4.6 shell: qualified `Commons.Color` palette access, `ShellIpc`, lazy panel content, vertical-bar awareness, current panel spacing and `Text.PlainText` on every text sink.
+- Added a local translation catalog and made all display strings follow Omarchy's language live.
+- Replaced the bundled ELF file picker with Omarchy's desktop-portal file chooser (`omarchy-file-select`), with `zenity`/`kdialog` fallbacks for older releases. The repository no longer ships a binary.
+- Added confirmation before deleting a profile, and fixed deleting an active profile racing its own `wg-quick down`.
+- Fixed notification click commands, which previously passed the whole command as one argv word.
+- Added privacy and notification settings; the public-IP lookup can be disabled.
+- Replaced hardcoded status colors with the active theme's accent, warning and urgent roles.
+- Bounded and validated IP-geolocation responses; stricter IPv4/IPv6 parsing.
+- Fixed clicking the already-connected profile asking `wg-quick` to bring up an existing interface again.
+- Refreshed the exit address after a reconnect.
 
-### **v1.2.2**
-- **🛡️ Hook Directive Security Scanning**: Added pre-flight scanning for `PreUp`, `PostUp`, `PreDown`, and `PostDown` arbitrary root execution directives; blocked unsafe profiles from executing via `pkexec`.
-- **🔒 Directory Permissions Enforcement**: Enforced strict `0700` permissions on the profiles directory to prevent multi-user enumeration.
-- **🧪 Test Suite Expansion**: Expanded automated unit test suite to 24 tests.
+### 1.2.4
 
-### **v1.2.1**
-- **🧹 Codebase Cleanup**: Removed legacy unused `parseWgDump` parser.
-- **📖 Documentation**: Added complete removal and uninstallation guide for Omarchy marketplace and manual setups.
+- Silent connect with passwordless sudo for `wg-quick`, falling back to `pkexec`.
 
-### **v1.2.0**
-- **⚡ Kernel State Synchronization**: Bound `connectionKey` directly to kernel interface status for accurate post-disconnect public IP updates.
+### 1.2.3
+
+- Graphical profile import, one-click profile removal, import permissions, and notification debouncing.
+
+### 1.2.2
+
+- Pre-flight scanning for root execution hooks and strict profiles-directory permissions.
+
+### 1.2.0
+
+- Kernel-state synchronization for accurate public-IP updates after disconnect.
 
 ---
 

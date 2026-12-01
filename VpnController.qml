@@ -7,45 +7,41 @@ import "Model.js" as Model
 //
 // Backend contract (duck-typed — a backend is any Item exposing these):
 //
-//   backendId, label, glyph          identity for the switcher chips
-//   supportsFilter, filterPlaceholder whether the panel shows its filter field
-//   filter                           panel writes the current filter text here
-//   detected                         tool is installed and has something to offer
-//   setupHint                        optional: what to do about being undetected
-//   connected, summary               headline state
-//   details                          [{ label, value }] shown while connected
-//   targets                          [{ key, label, detail, glyph, args }]
-//   emptyText                        shown when targets is empty
-//   toggles                          [{ key, label, detail, value, busy }] tool settings
-//   busy, actionStatus, lastError    transient feedback
-//   detect(force)                    is the tool here? probing only — a hidden
-//                                    backend gets this and nothing else
-//   refresh()                        ask the tool where it stands
-//   connectTo(target), disconnect(), toggleConnection()
-//   setToggle(key, value)            flip one of the tool's own settings
+//   backendId, label, glyph            identity for the switcher chips
+//   detected                           tool is installed and has something to offer
+//   setupHint                          what to do about being undetected
+//   connected, summary                 headline state
+//   englishSummary                     the same for the CLI, never translated
+//   details                            [{ label, value }] shown while connected
+//   targets                            [{ key, label, detail, glyph, args }]
+//   emptyText                          shown when targets is empty
+//   busy, actionStatus, lastError      transient feedback
+//   detect(force)                      is the tool here? probing only
+//   refresh()                          ask the tool where it stands
+//   connectTo(target), disconnect(), reconnect(), toggleConnection()
 Item {
   id: root
   visible: false
 
   property var settings: ({})
+  property var strings: null
 
-  // Set when the user picks a chip; "" follows `preferredBackend`.
+  // Set when the user picks a chip; "" follows the connected backend or the
+  // first available one.
   property string selectedId: ""
 
-  readonly property var backends: [wireGuard]
-  // Tools this machine has. Hiding one is a statement about the widget, not
-  // about the machine, so the settings view lists these — including the hidden
-  // ones, which would otherwise be unreachable once they were switched off.
-  readonly property var detectedBackends: backends.filter(function(backend) { return backend.detected })
-  readonly property var hiddenBackendIds: Model.parseBackendIds(setting("hiddenBackends", ""))
-  readonly property var availableBackends: detectedBackends.filter(function(backend) {
-    return !root.isHidden(backend.backendId)
-  })
-  readonly property int refreshIntervalSec: intSetting("refreshIntervalSec", 15, 5, 600)
-
-  function isHidden(backendId) {
-    return hiddenBackendIds.indexOf(String(backendId)) !== -1
+  function tr(key, fallback) {
+    if (root.strings && typeof root.strings.t === "function") {
+      var value = root.strings.t(key, fallback)
+      if (typeof value === "string" && value !== "") return value
+    }
+    return fallback !== undefined ? fallback : key
   }
+
+  readonly property var backends: [wireGuard]
+  readonly property var detectedBackends: backends.filter(function(backend) { return backend.detected })
+  readonly property var availableBackends: detectedBackends
+  readonly property int refreshIntervalSec: intSetting("refreshIntervalSec", 15, 5, 600)
 
   readonly property var active: {
     var available = availableBackends
@@ -74,33 +70,32 @@ Item {
     return null
   }
 
+  // What the bar tooltip and the hero say. Re-evaluates with the language.
   readonly property string barSummary: {
-    if (!anyDetected) {
-      return detectedBackends.length > 0 ? "Every VPN tool is hidden" : "No VPN tool installed"
+    if (!anyDetected) return root.tr("vpn.summary.noTool", "No VPN tool installed")
+    var backend = connectedBackend
+    if (!backend) {
+      if (active && active.profiles && active.profiles.length === 0) return root.tr("vpn.summary.noProfiles", "No profiles")
+      return root.tr("vpn.summary.notConnected", "Not connected")
     }
+    return backend.label + " · " + backend.summary
+  }
+
+  // IPC output is read by scripts and stays in English, like every other
+  // diagnostic in the shell.
+  readonly property string statusEnglish: {
+    if (!anyDetected) return "No VPN tool installed"
     var backend = connectedBackend
     if (!backend) {
       if (active && active.profiles && active.profiles.length === 0) return "No profiles"
       return "Not connected"
     }
-    return backend.label + " · " + backend.summary
+    return backend.label + " · " + backend.englishSummary
   }
 
-  readonly property var switcherOptions: availableBackends.map(function(backend) {
-    return { value: backend.backendId, label: backend.label }
-  })
-
-  // An installed tool with nothing to show hides itself, so the panel would
-  // otherwise tell you to install what you already have. Optional: a backend
-  // without the property simply has nothing to say.
-  readonly property string setupHint: {
-    for (var i = 0; i < backends.length; i++) {
-      if (isHidden(backends[i].backendId)) continue
-      var hint = backends[i].setupHint
-      if (hint !== undefined && String(hint) !== "") return String(hint)
-    }
-    return ""
-  }
+  // An installed tool with nothing to show explains itself, so the panel does
+  // not tell you to install what you already have.
+  readonly property string setupHint: backends.length > 0 ? backends[0].setupHint : ""
 
   // ------------------------------------------------------------- public IP & Geo
 
@@ -126,9 +121,13 @@ Item {
   property bool _ipPending: false
   property int _ipRetryCount: 0
 
+  readonly property bool ipLookupEnabled: setting("lookupPublicIp", true) === true
+  readonly property bool notificationsEnabled: setting("notifications", true) === true
+
   // Identifies the tunnel currently carrying traffic. Any change to it — a
   // connect, a disconnect, a server switch — means the exit address changed,
   // which is the only thing that should cost a network round trip. No polling.
+  // The English summary keeps a language switch from looking like a new tunnel.
   readonly property string connectionKey: {
     var activeBackend = null
     for (var i = 0; i < availableBackends.length; i++) {
@@ -138,7 +137,7 @@ Item {
       }
     }
     if (!activeBackend) return "direct"
-    var sum = String(activeBackend.summary || "").trim()
+    var sum = String(activeBackend.englishSummary || "").trim()
     if (sum === "" || sum === "Not connected" || sum === "No profiles") {
       var prof = activeBackend.activeProfile
       if (prof && prof.name) sum = prof.name
@@ -147,7 +146,6 @@ Item {
     return activeBackend.backendId + "|" + sum
   }
 
-  property bool notificationsEnabled: true
   property string _previousConnectionKey: ""
   property string _lastNotifiedKey: ""
 
@@ -161,13 +159,19 @@ Item {
     if (!notificationsEnabled) return
     var u = urgency || "normal"
     var g = glyph || Model.GLYPH_SHIELD
+    // --exec takes the click command as separate argv words; passing one
+    // quoted sentence would look for a program with spaces in its name.
     notifyProcess.command = [
       "omarchy-notification-send",
+      "--app-name", "VPN",
       "-g", g,
       "-u", u,
-      "--exec", "omarchy-shell yeleticc.vpn open",
+      // One stable id: a bar exists per monitor, so two instances can report
+      // the same change. Replacing keeps that to one visible card.
+      "-r", "7311",
       title,
-      message || ""
+      Model.elide(message || "", 120),
+      "--exec", "omarchy-shell", "yeleticc.vpn", "open"
     ]
     notifyProcess.running = true
   }
@@ -179,14 +183,14 @@ Item {
     onTriggered: {
       if (connectionKey === "direct" && _lastNotifiedKey !== "direct" && _lastNotifiedKey !== "") {
         _lastNotifiedKey = "direct"
-        notify("VPN Disconnected", "Reverted to direct network", Model.GLYPH_SHIELD_OFF, "normal")
+        notify(root.tr("vpn.notify.disconnected", "VPN Disconnected"),
+          root.tr("vpn.notify.direct", "Reverted to direct network"),
+          Model.GLYPH_SHIELD_OFF, "normal")
       }
     }
   }
 
-  onConnectionKeyChanged: {
-    var oldKey = _previousConnectionKey
-    _previousConnectionKey = connectionKey
+  function clearGeo() {
     publicIp = ""
     geoCity = ""
     geoRegion = ""
@@ -196,18 +200,27 @@ Item {
     locationText = ""
     ipFailed = false
     _ipRetryCount = 0
-    ipFetching = true
-    ipSettle.restart()
+  }
+
+  onConnectionKeyChanged: {
+    var oldKey = _previousConnectionKey
+    _previousConnectionKey = connectionKey
+    clearGeo()
+    if (ipLookupEnabled) {
+      ipFetching = true
+      ipSettle.restart()
+    } else {
+      ipFetching = false
+    }
 
     if (oldKey !== "" && oldKey !== undefined) {
       if (connectionKey !== "direct") {
         disconnectNotifyTimer.stop()
-        var summary = connectionKey.split("|")[1] || ""
-        if (summary !== "" && summary !== "Not connected" && summary !== "No profiles") {
-          if (_lastNotifiedKey !== connectionKey) {
-            _lastNotifiedKey = connectionKey
-            notify("VPN Connected", summary, Model.GLYPH_SHIELD, "normal")
-          }
+        var backend = connectedBackend
+        var summary = backend ? backend.summary : ""
+        if (summary !== "" && _lastNotifiedKey !== connectionKey) {
+          _lastNotifiedKey = connectionKey
+          notify(root.tr("vpn.notify.connected", "VPN Connected"), summary, Model.GLYPH_SHIELD, "normal")
         }
       } else if (oldKey !== "direct") {
         disconnectNotifyTimer.restart()
@@ -215,15 +228,27 @@ Item {
     }
   }
 
+  onIpLookupEnabledChanged: {
+    if (ipLookupEnabled) {
+      if (publicIp === "") ipSettle.restart()
+    } else {
+      ipSettle.stop()
+      ipRetryTimer.stop()
+      clearGeo()
+      ipFetching = false
+    }
+  }
+
   // A shell restart inherits whatever tunnel was already up, so no change ever
-  // fires. One request at startup gives the bar tooltip something to say.
+  // fires. Adopt the current key without inventing a notification; the first
+  // real change after that is what gets announced.
   Component.onCompleted: {
     _previousConnectionKey = connectionKey
     _lastNotifiedKey = connectionKey
-    ipSettle.restart()
   }
 
   function refreshPublicIp() {
+    if (!ipLookupEnabled) return
     if (ipProcess.running) {
       _ipPending = true
       return
@@ -237,7 +262,7 @@ Item {
   // early returns the old address.
   Timer {
     id: ipSettle
-    interval: 800
+    interval: 900
     repeat: false
     onTriggered: root.refreshPublicIp()
   }
@@ -253,16 +278,33 @@ Item {
     }
   }
 
+  // A reconnect turns the same tunnel back on, so connectionKey does not
+  // change and the normal on-change lookup never fires. Give wg-quick time to
+  // finish before asking what the exit address is now.
+  Timer {
+    id: reconnectIpTimer
+    interval: 2500
+    repeat: false
+    onTriggered: if (root.ipLookupEnabled) root.refreshPublicIp()
+  }
+
   // Over HTTPS, and not by accident: a bare hostname would leave curl on plain
   // HTTP, where anyone between this machine and the exit — the very party a
   // VPN is run against — could hand back any address they liked and have the
-  // panel present it as proof the tunnel works. `--fail` keeps an error body
-  // out of the answer; the parser rejects anything that is not an address.
+  // panel present it as proof the tunnel works. --fail keeps an error body out
+  // of the answer, --max-filesize bounds it, and the parser rejects anything
+  // that is not an address.
   Process {
     id: ipProcess
     running: false
-    command: ["curl", "--silent", "--fail", "--max-time", "5", "https://ipinfo.io/json"]
+    command: [
+      "curl", "--silent", "--fail", "--location",
+      "--max-time", "6", "--max-filesize", "65536",
+      "--proto", "=https", "--proto-redir", "=https",
+      "https://ipinfo.io/json"
+    ]
     stdout: StdioCollector { id: ipStdout; waitForEnd: true }
+    stderr: StdioCollector { waitForEnd: true }
     onExited: function(exitCode) {
       root.ipFetching = false
       var raw = String(ipStdout.text || "")
@@ -347,6 +389,7 @@ Item {
     cancelPending()
     clearNotice()
     backend.reconnect()
+    reconnectIpTimer.restart()
   }
 
   // A warning about the connect that is about to run, kept here rather than on
@@ -439,24 +482,16 @@ Item {
     }
   }
 
-  // A hidden tool is still probed — the settings view has to list it for you to
-  // switch it back on — but never polled: not asking is the point of hiding it.
-  // The two calls are kept separate here rather than chained inside a backend,
-  // because a `detect()` that falls through to a refresh once probed would poll
-  // a hidden tool forever through the detect branch alone.
-  //
   // Binaries do not come and go while the shell runs, so a tool that answered
   // "not installed" is asked once and then left alone; the poll would otherwise
   // spawn a probe per missing tool every interval, forever, to re-answer a
   // question whose answer never changed. `force` is the user asking — opening
   // the panel, pressing r, middle-clicking the icon — which is exactly when
-  // something might have been installed since, and the one time a hidden tool
-  // is looked at again so the settings view is not listing a stale machine.
+  // something might have been installed since.
   function refreshAll(force) {
     var recheck = force === true
     for (var i = 0; i < backends.length; i++) {
       backends[i].detect(recheck)
-      if (isHidden(backends[i].backendId)) continue
       backends[i].refresh()
     }
   }
@@ -464,6 +499,7 @@ Item {
   WireGuardBackend {
     id: wireGuard
     settings: root.settings
+    strings: root.strings
     geoInfo: root.geoInfo
   }
 
