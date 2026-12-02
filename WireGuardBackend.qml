@@ -73,6 +73,16 @@ Item {
     root.lastError = ""
   }
 
+  // Make the one common system-package failure actionable. Without the
+  // provider wg-quick reaches set_dns, fails, and tears the interface back
+  // down, so the raw line looks like the tunnel itself was rejected.
+  function connectError(output) {
+    if (Model.isResolvconfError(output)) {
+      return root.tr("vpn.error.resolvconf", "WireGuard could not set DNS because resolvconf is missing. Install systemd-resolvconf or openresolv from the official repositories.")
+    }
+    return Model.elide(output, 160)
+  }
+
   // Map the small codes the import/remove shell helpers print to strings a
   // person can act on. Anything else is technical output, elided and shown raw.
   function setShellError(raw, fallbackKey, fallbackText) {
@@ -619,7 +629,7 @@ Item {
       root._stage = ""
       if (exitCode !== 0) {
         root._desired = -1
-        root.lastError = Model.elide(output, 160)
+        root.lastError = root.connectError(output)
       } else {
         root.lastError = ""
       }

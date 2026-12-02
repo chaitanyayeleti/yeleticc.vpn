@@ -3,8 +3,8 @@
 A native WireGuard VPN widget and management panel for the **Omarchy 4.6+ shell**.
 
 ![Omarchy Plugin](https://img.shields.io/badge/Omarchy-4.6%2B-blue?style=flat-square)
-![Version](https://img.shields.io/badge/Version-1.3.0-indigo?style=flat-square)
-![Tests](https://img.shields.io/badge/Tests-30%20passed-brightgreen?style=flat-square)
+![Version](https://img.shields.io/badge/Version-1.3.1-indigo?style=flat-square)
+![Tests](https://img.shields.io/badge/Tests-31%20passed-brightgreen?style=flat-square)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg?style=flat-square)
 ![Category: Network](https://img.shields.io/badge/Category-Network-orange?style=flat-square)
 
@@ -36,6 +36,7 @@ A native WireGuard VPN widget and management panel for the **Omarchy 4.6+ shell*
 - **Omarchy 4.6 or newer** (the Quattro shell).
 - **`wireguard-tools`** — provides `wg` and `wg-quick`.
 - **`curl`** — only used when the public-IP lookup is enabled.
+- **A `resolvconf` provider** for profiles with a `DNS` line — `systemd-resolvconf` (recommended alongside the active `systemd-resolved`) or `openresolv`. Without one, `wg-quick` creates the interface, fails to apply DNS, and removes the interface again. The plugin reports that case as a missing dependency rather than a failed tunnel.
 
 Install those two packages from the Arch repositories with Omarchy's package manager if they are not already present. The plugin does not install or upgrade system packages itself.
 
@@ -186,6 +187,11 @@ The panel content is built on first open (`KeyboardPanel.content`), so the close
 ---
 
 ## Changelog
+
+### 1.3.1
+
+- **Clear DNS-provider error** — when a profile contains `DNS` and `resolvconf` is missing, the panel now explains that `systemd-resolvconf` or `openresolv` is needed instead of showing the raw `wg-quick` teardown line. This was the cause of connections that authenticated with `pkexec` and then disappeared.
+- **Documented the resolver dependency** in Requirements.
 
 ### 1.3.0
 

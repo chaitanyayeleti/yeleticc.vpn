@@ -288,6 +288,14 @@ function wgSummary(profiles, tr) {
     : trText(tr, "vpn.summary.notConnected", "Not connected")
 }
 
+// wg-quick calls resolvconf to apply a profile's DNS line. On a minimal
+// Arch install that provider may be missing; wg-quick then deletes the
+// interface it just created, which looks like a failed connection rather than
+// a missing system package.
+function isResolvconfError(text) {
+  return /resolvconf:\s*(?:command\s+not\s+found|not\s+found)/i.test(String(text || ""))
+}
+
 function parsePingOutput(raw) {
   var text = String(raw || "").trim()
   var result = { latencyMs: -1, packetLoss: -1 }
