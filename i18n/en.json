@@ -92,5 +92,6 @@
   "vpn.notify.connected": "VPN Connected",
   "vpn.notify.disconnected": "VPN Disconnected",
   "vpn.notify.direct": "Reverted to direct network",
-  "vpn.empty.noProfiles": "No profiles yet. Drop a WireGuard *.conf in %1"
+  "vpn.empty.noProfiles": "No profiles yet. Drop a WireGuard *.conf in %1",
+  "vpn.error.resolvconf": "WireGuard could not set DNS because resolvconf is missing. Install systemd-resolvconf or openresolv from the official repositories."
 }

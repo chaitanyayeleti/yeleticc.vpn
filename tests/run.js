@@ -299,6 +299,14 @@ test("activeWgProfile returns the connected one or nothing", () => {
   eq(Model.activeWgProfile([{ name: "b", active: true }]).name, "b")
 })
 
+test("isResolvconfError recognizes the missing DNS provider failure", () => {
+  eq(Model.isResolvconfError("/usr/bin/wg-quick: line 32: resolvconf: command not found"), true)
+  eq(Model.isResolvconfError("resolvconf: not found"), true)
+  eq(Model.isResolvconfError("RTNETLINK answers: Operation not permitted"), false)
+  eq(Model.isResolvconfError(""), false)
+  eq(Model.isResolvconfError(null), false)
+})
+
 test("parsePingOutput parses round-trip time and packet loss", () => {
   const sample = "2 packets transmitted, 2 received, 0% packet loss, time 1001ms\nrtt min/avg/max/mdev = 20.974/22.450/24.120/0.010 ms\n"
   const parsed = Model.parsePingOutput(sample)
