@@ -37,6 +37,21 @@ Panel {
     directory: Qt.resolvedUrl("i18n")
   }
 
+  // There is one bar copy per monitor. The first live copy in the bar's
+  // widget list owns the only VpnController allowed to poll, ping or query
+  // the public IP; every other copy displays that controller. IpcRegistry
+  // revision changes whenever a copy's ShellIpc registers or disappears, so
+  // the owner is reselected when monitors or widgets come and go.
+  readonly property int ipcRevision: Commons.IpcRegistry.revision
+  readonly property var peers: {
+    if (root.ipcRevision < 0) return []
+    return bar && typeof bar.moduleWidgets === "function" ? bar.moduleWidgets(root.moduleName) : []
+  }
+  readonly property var leaderPanel: root.ipcRevision >= 0 && root.peers.length > 0 ? root.peers[0] : null
+  readonly property bool isDataOwner: !root.leaderPanel || root.leaderPanel === root
+  readonly property var ownController: ownVpn
+  readonly property var vpn: root.isDataOwner ? ownVpn : root.leaderPanel.ownController
+
   readonly property var backend: vpn.active
   readonly property bool reconnectVisible: backend !== null && backend.connected
   readonly property bool masterVisible: backend !== null
@@ -92,12 +107,12 @@ Panel {
   }
   readonly property string heroMeta: {
     if (backend === null) return strings.t("vpn.meta.noTool")
+    if (backend.busy) return strings.t("vpn.meta.working")
     if (backend.connected) {
       if (vpn.locationText !== "") return Model.format(strings.t("vpn.meta.connectedTo"), vpn.locationText)
       return strings.t("vpn.meta.connected")
     }
     if (backend.profiles.length === 0) return strings.t("vpn.meta.noProfiles")
-    if (backend.busy) return strings.t("vpn.meta.working")
     return strings.t("vpn.meta.disconnected")
   }
   readonly property bool heroConnected: backend !== null && backend.connected
@@ -189,7 +204,7 @@ Panel {
     // The current row already carries traffic; connecting it again would only
     // make wg-quick complain that the interface exists.
     if (item.target.active || item.target.key === backend.currentKey) return
-    vpn.connectVia(backend, item.target)
+    vpn.connectTo(item.target)
   }
 
   function requestRemove(target) {
@@ -290,9 +305,10 @@ Panel {
   }
 
   VpnController {
-    id: vpn
+    id: ownVpn
     settings: root.settings
     strings: strings
+    owned: root.isDataOwner
   }
 
   Timer {
@@ -303,6 +319,7 @@ Panel {
   }
 
   ShellIpc {
+    id: ipc
     target: root.ipcTarget
 
     function open(): void { root.open() }
@@ -310,8 +327,7 @@ Panel {
     function show(): void { root.open() }
     function hide(): void { root.close() }
     function toggle(): string {
-      vpn.toggleActive()
-      return "ok"
+      return vpn.toggleActive()
     }
     function refresh(): string {
       vpn.refreshAll(true)
@@ -320,35 +336,23 @@ Panel {
     }
     function status(): string { return vpn.statusEnglish }
     function ip(): string { return vpn.publicIp !== "" ? vpn.publicIp : "unknown" }
-    function backends(): string {
-      return vpn.availableBackends.map(function(b) { return b.backendId }).join(" ")
-    }
-    function use(backendId: string): string {
-      vpn.selectBackend(backendId)
-      return vpn.active ? vpn.active.backendId : "none"
-    }
     function connect(target: string): string {
       if (!vpn.active) return "no backend"
-      var wanted = String(target || "")
-      if (wanted === "") {
-        vpn.toggleActive()
-        return "ok"
-      }
-      var byCode = "country:" + wanted.toUpperCase()
-      var targets = vpn.active.targets
-      for (var i = 0; i < targets.length; i++) {
-        var candidate = targets[i]
-        if (candidate.key === wanted || candidate.key === byCode
-            || candidate.detail === wanted || candidate.label === wanted) {
-          if (candidate.blocked) return "blocked: profile contains root hooks (PostUp/PreUp)"
-          vpn.connectVia(vpn.active, candidate)
-          return "ok"
-        }
-      }
-      return "unknown target"
+      var wanted = String(target || "").trim()
+      if (wanted === "") return vpn.toggleActive()
+      // A bare profile name and its .conf spelling both address the same
+      // row. Display-only text such as "WireGuard profile" never matches.
+      var candidate = Model.profileForTarget(vpn.active.targets, wanted)
+      if (!candidate) return "unknown target"
+      if (candidate.blocked) return "blocked: profile contains root hooks (PostUp/PreUp)"
+      if (candidate.active || candidate.key === vpn.active.currentKey) return "already connected"
+      vpn.connectTo(candidate)
+      return "ok"
     }
     function disconnect(): string {
       if (!vpn.active) return "no backend"
+      if (!vpn.active.connected) return "not connected"
+      if (vpn.active.busy) return "busy"
       vpn.disconnectActive()
       return "ok"
     }
@@ -357,8 +361,7 @@ Panel {
     function quickconnect(): string {
       if (!vpn.active) return "no backend"
       if (vpn.active.connected) return "already connected"
-      vpn.toggleActive()
-      return "ok"
+      return vpn.toggleActive()
     }
   }
 
@@ -372,8 +375,13 @@ Panel {
     dimmed: !vpn.anyConnected
     tooltipText: Model.format(strings.t("vpn.tooltip"), vpn.barSummary)
     onPressed: function(buttonCode) {
-      if (buttonCode === Qt.RightButton) vpn.toggleActive()
-      else if (buttonCode === Qt.MiddleButton) {
+      if (buttonCode === Qt.RightButton) {
+        // A right-click can only toggle directly when there is one answer.
+        // With several profiles (or none) open the panel on the action
+        // status so the click is never silent.
+        var result = vpn.toggleActive()
+        if (result !== "ok" && result !== "busy") root.open()
+      } else if (buttonCode === Qt.MiddleButton) {
         vpn.refreshAll(true)
         vpn.refreshPublicIp()
       } else root.toggle()
@@ -707,9 +715,11 @@ Panel {
                 iconText: Model.GLYPH_LOCK
                 accentColor: root.accent
                 title: strings.t("vpn.metric.tunnel")
-                value: (root.backend && root.backend.activeHealth && root.backend.activeHealth.defaultRoute)
-                  ? strings.t("vpn.metric.fullRoute")
-                  : strings.t("vpn.metric.splitRoute")
+                value: (root.backend && root.backend.activeHealth)
+                  ? (root.backend.activeHealth.defaultRoute
+                    ? strings.t("vpn.metric.fullRoute")
+                    : strings.t("vpn.metric.splitRoute"))
+                  : "—"
                 subtext: vpn.locationText !== ""
                   ? ((vpn.geoFlag !== "" ? vpn.geoFlag + " " : "") + vpn.locationText)
                   : (root.backend && root.backend.endpoint !== ""
