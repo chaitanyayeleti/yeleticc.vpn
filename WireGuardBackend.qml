@@ -35,6 +35,9 @@ Item {
   property double _healthSampleTime: 0
   property var pingInfo: null
   property var geoInfo: null
+  // The latency ping is an outbound request. It follows the same privacy
+  // switch as the IP lookup so "lookup off" really means no traffic of its own.
+  readonly property bool networkChecksEnabled: setting("lookupPublicIp", true) === true
 
   // Transient status is kept as a key and an argument rather than a finished
   // sentence, so a language switch while it is on screen translates it too.
@@ -43,7 +46,20 @@ Item {
   readonly property string actionStatus: actionKey === ""
     ? ""
     : Model.format(root.tr(actionKey, actionKey), actionArg)
-  property string lastError: ""
+  // Errors are stored as a key (or a raw diagnostic), never as a finished
+  // sentence, so switching language re-renders a visible error too.
+  property string errorKey: ""
+  property string errorFallback: ""
+  property string errorArg: ""
+  property string lastErrorRaw: ""
+  readonly property string lastError: {
+    if (root.errorKey !== "") return Model.format(root.tr(root.errorKey, root.errorFallback), root.errorArg)
+    return root.lastErrorRaw
+  }
+  // A failed scan is cleared by the next successful scan; an action error is
+  // cleared only by the user's next action or a later success. Polling must
+  // never erase the reason a connect/disconnect failed.
+  property bool _listErrorActive: false
 
   function tr(key, fallback) {
     if (root.strings && typeof root.strings.t === "function") {
@@ -65,27 +81,59 @@ Item {
     actionStatusTimer.stop()
   }
 
-  function setError(key, fallback) {
-    root.lastError = root.tr(key, fallback)
+  function setError(key, fallback, arg) {
+    root._listErrorActive = false
+    root.errorKey = key || ""
+    root.errorFallback = fallback || ""
+    root.errorArg = arg === undefined || arg === null ? "" : String(arg)
+    root.lastErrorRaw = ""
+  }
+
+  function setRawError(text) {
+    root._listErrorActive = false
+    root.errorKey = ""
+    root.errorFallback = ""
+    root.errorArg = ""
+    root.lastErrorRaw = String(text === undefined || text === null ? "" : text)
   }
 
   function clearError() {
-    root.lastError = ""
+    root._listErrorActive = false
+    root.errorKey = ""
+    root.errorFallback = ""
+    root.errorArg = ""
+    root.lastErrorRaw = ""
   }
 
-  // Make the one common system-package failure actionable. Without the
-  // provider wg-quick reaches set_dns, fails, and tears the interface back
-  // down, so the raw line looks like the tunnel itself was rejected.
-  function connectError(output) {
-    if (Model.isResolvconfError(output)) {
-      return root.tr("vpn.error.resolvconf", "WireGuard could not set DNS because resolvconf is missing. Install systemd-resolvconf or openresolv from the official repositories.")
+  function isAuthCancellation(exitCode) {
+    return !root._sudoNoPasswd && (exitCode === 126 || exitCode === 127)
+  }
+
+  // Make the common system failures actionable and keep localised errors as
+  // keys. Raw wg-quick diagnostics are the fallback for anything unexpected.
+  function errorInfo(output, exitCode) {
+    var text = String(output || "").trim()
+    if (!root._sudoNoPasswd && exitCode === 126) {
+      return { key: "vpn.error.authCancelled", fallback: "Authentication was cancelled.", raw: "" }
     }
-    return Model.elide(output, 160)
+    if (!root._sudoNoPasswd && exitCode === 127) {
+      return { key: "vpn.error.authRefused", fallback: "Authentication was refused.", raw: "" }
+    }
+    if (Model.isResolvconfError(text)) {
+      return {
+        key: "vpn.error.resolvconf",
+        fallback: "WireGuard could not set DNS because resolvconf is missing. Install systemd-resolvconf or openresolv from the official repositories.",
+        raw: ""
+      }
+    }
+    if (text === "") return { key: "vpn.error.command", fallback: "The WireGuard command failed.", raw: "" }
+    return { key: "", fallback: "", raw: Model.elide(text, 160) }
   }
 
   // Map the small codes the import/remove shell helpers print to strings a
   // person can act on. Anything else is technical output, elided and shown raw.
   function setShellError(raw, fallbackKey, fallbackText) {
+    root._listErrorActive = false
     root.clearAction()
     var text = String(raw || "").trim()
     if (text.indexOf("code:exists") === 0) return root.setError("vpn.error.exists", "A profile with that name already exists.")
@@ -97,7 +145,8 @@ Item {
     if (text.indexOf("code:path") === 0) return root.setError("vpn.error.path", "That profile is outside the profiles folder.")
     if (text.indexOf("code:missing") === 0) return root.setError("vpn.error.missing", "That profile no longer exists.")
     if (text.indexOf("code:remove") === 0) return root.setError("vpn.error.remove", "The profile could not be removed.")
-    root.lastError = Model.elide(text !== "" ? text : root.tr(fallbackKey, fallbackText), 160)
+    if (text === "") return root.setError(fallbackKey, fallbackText)
+    root.setRawError(Model.elide(text, 160))
   }
 
   onConnectedChanged: {
@@ -105,23 +154,58 @@ Item {
       pingInfo = null
       _previousHealth = ({})
       _healthSampleTime = 0
-    } else if (!pingProcess.running) {
+    }
+  }
+
+  // Ping only after the kernel actually reports the tunnel up, never on the
+  // optimistic _desired state while wg-quick is still running.
+  onActiveNowChanged: {
+    if (!activeNow) {
+      pingInfo = null
+    } else if (networkChecksEnabled && !pingProcess.running) {
+      pingProcess.running = true
+    }
+  }
+
+  onNetworkChecksEnabledChanged: {
+    if (!networkChecksEnabled) {
+      pingInfo = null
+      if (pingProcess.running) pingProcess.running = false
+    } else if (activeNow && !pingProcess.running) {
       pingProcess.running = true
     }
   }
 
   property bool _wgPresent: false
   property bool _probed: false
+  property bool _ready: false
+  property bool _sudoWgShow: false
   // Detected after the tools are found: does `sudo -n wg-quick ...` work
-  // without a password prompt? If so, elevate() prefers it over pkexec so
+  // without a password prompt? If so, elevateWgQuick() prefers it over pkexec so
   // connecting is silent on machines with a NOPASSWD sudoers rule for
   // wg-quick.
   property bool _sudoNoPasswd: false
 
-  // Builds the elevated command for a wg-quick action, e.g. elevate(["up", path]).
-  function elevate(args) {
-    var prefix = root._sudoNoPasswd ? ["sudo", "-n"] : ["pkexec"]
-    return prefix.concat(["wg-quick"]).concat(args)
+  function polkitReason(action, confFile) {
+    var name = Model.wgInterfaceFor(confFile)
+    if (action === "down") return Model.format(root.tr("vpn.polkit.disconnect", "Disconnect WireGuard profile %1"), name)
+    if (root._op === "reconnect") return Model.format(root.tr("vpn.polkit.reconnect", "Reconnect WireGuard profile %1"), name)
+    return Model.format(root.tr("vpn.polkit.connect", "Connect to WireGuard profile %1"), name)
+  }
+
+  // Builds the elevated command for one wg-quick action. pkexec gets an
+  // Omarchy polkit expectation first, so the password card says why it is
+  // asking instead of showing a bare command line. exec preserves pkexec's
+  // 126/127 cancelled/refused exit codes.
+  function elevateWgQuick(action, confFile) {
+    if (root._sudoNoPasswd) return ["sudo", "-n", "wg-quick", action, confFile]
+    var program = "wg-quick " + action + " " + confFile
+    var reason = root.polkitReason(action, confFile)
+    return [
+      "bash", "-c",
+      'omarchy-shell -q omarchy.polkit expect "$1" "$2" 2>/dev/null || true; shift 2; exec pkexec "$@"',
+      "_", program, reason, "wg-quick", action, confFile
+    ]
   }
 
   // -1 follows reality, 0/1 overrides it while a command is in flight, so the
@@ -129,26 +213,27 @@ Item {
   property int _desired: -1
   property var _pendingTarget: null
   property var _pendingRemoval: null
-  // "" when nothing is in flight, "handover" while the old tunnel is being
-  // taken down, "final" while the picked one comes up.
-  property string _stage: ""
+  // High-level action in flight: "" | "connect" | "disconnect" |
+  // "reconnect" | "remove-active". `_phase` is the elevated command that the
+  // preflight is about to allow: "down" or "up".
+  property string _op: ""
+  property string _phase: ""
+  property string _nextAction: ""
+  property string _nextConf: ""
 
   readonly property bool detected: _wgPresent
-  readonly property bool connected: _desired === -1 ? _activeNow : (_desired === 1)
-  readonly property bool _activeNow: Model.activeWgProfile(profiles) !== null
-  readonly property bool _working: connectProcess.running || chainTimer.running || _desired !== -1
+  readonly property bool ready: _ready
+  readonly property bool connected: _desired === -1 ? activeNow : (_desired === 1)
+  readonly property bool activeNow: Model.activeWgProfile(profiles) !== null
+  readonly property bool _working: verifyProcess.running || connectProcess.running || _desired !== -1
   // Polling is not an action: a background refresh should not make the master
   // switch flicker or refuse a click every fifteen seconds.
   readonly property bool busy: _working || removeProcess.running || importProcess.running
 
-  readonly property string profilesDir: {
-    var dir = String(root.setting("profilesDir", "~/.config/omarchy/vpn/profiles")).trim()
-    if (dir === "") dir = "~/.config/omarchy/vpn/profiles"
-    var home = Quickshell.env("HOME") || ""
-    if (dir === "~") return home
-    if (dir.indexOf("~/") === 0) return home + dir.substring(1)
-    return dir
-  }
+  readonly property string profilesDir: Model.resolveProfilesDir(
+    root.setting("profilesDir", "~/.config/omarchy/vpn/profiles"),
+    Quickshell.env("HOME") || ""
+  )
 
   // The display copy is bounded; the English copy keeps the full name so
   // connectionKey stays stable and collision-free.
@@ -202,40 +287,111 @@ Item {
   }
 
   function refresh() {
-    if (!_wgPresent || listProcess.running || statusProcess.running || removeProcess.running) return
+    if (!_wgPresent || _op !== "" || verifyProcess.running || connectProcess.running
+        || listProcess.running || statusProcess.running || removeProcess.running) return
     listProcess.running = true
+  }
+
+  // Every elevated wg-quick command is preceded by a fresh read of the exact
+  // profile file. The listing scan only decides how rows look; it is never
+  // trusted as authorization. A missing, unreadable, or hook-carrying file
+  // fails closed, and the timer/removal flags are cleared with it so a failed
+  // preflight cannot leave a queued operation behind.
+  function beginAction(op, target) {
+    root._op = op
+    root._pendingTarget = target || null
+    root._pendingRemoval = null
+    root.clearError()
+  }
+
+  function abortAction(errorKey, fallback, raw, actionKey) {
+    root._op = ""
+    root._phase = ""
+    root._nextAction = ""
+    root._nextConf = ""
+    root._pendingTarget = null
+    root._pendingRemoval = null
+    root._desired = -1
+    root._listErrorActive = false
+    root.errorKey = errorKey || ""
+    root.errorFallback = fallback || ""
+    root.errorArg = ""
+    root.lastErrorRaw = raw || ""
+    if (actionKey && actionKey !== "") root.setAction(actionKey)
+    else root.clearAction()
+    settleTimer.ticks = 0
+    settleTimer.restart()
+    root.refresh()
+  }
+
+  function finishAction() {
+    root._op = ""
+    root._phase = ""
+    root._nextAction = ""
+    root._nextConf = ""
+    root._pendingTarget = null
+    root._pendingRemoval = null
+    root.clearError()
+    root.clearAction()
+    settleTimer.ticks = 0
+    settleTimer.restart()
+    root.refresh()
+  }
+
+  function runVerified(action, confFile, phase) {
+    if (!confFile || (action !== "up" && action !== "down")) {
+      root.abortAction("vpn.error.action", "The VPN action could not be started.")
+      return
+    }
+    root._nextAction = action
+    root._nextConf = confFile
+    root._phase = phase
+    // status 1 means "no hook directive matched" — the only safe result.
+    // A match (0), a missing file, an unreadable file, or a grep error blocks
+    // the command. Model.profileScanCommand is the exact command tested by
+    // tests/run.js, so the runtime scanner cannot drift from its tests.
+    verifyProcess.command = ["bash", "-c", Model.profileScanCommand(Util.shellQuote(confFile))]
+    verifyProcess.running = true
+  }
+
+  function startElevated() {
+    var action = root._nextAction
+    var confFile = root._nextConf
+    if (!confFile || (action !== "up" && action !== "down")) {
+      root.abortAction("vpn.error.action", "The VPN action could not be started.")
+      return
+    }
+    if (root._op === "connect" || root._op === "reconnect") root._desired = 1
+    else if (root._op === "disconnect" || root._op === "remove-active") root._desired = 0
+    connectProcess.command = root.elevateWgQuick(action, confFile)
+    connectProcess.running = true
   }
 
   function connectTo(target) {
     if (!detected || _working || !target || !target.confFile) return
 
     if (target.blocked || target.hasHooks) {
-      root.lastError = root.tr("vpn.action.blocked", "Blocked: Profile contains executable root hooks (PostUp/PreUp). Remove hooks to connect.")
-      setAction("vpn.action.blocked")
+      root.setError("vpn.action.blocked", "Blocked: Profile contains executable root hooks (PostUp/PreUp). Remove hooks to connect.")
+      root.setAction("vpn.action.blocked")
       return
     }
     // Clicking the profile that is already up is not a request to bring it up
     // twice; wg-quick would fail with "already exists".
     if (target.active || target.key === currentKey) return
 
-    _desired = 1
-    _pendingTarget = target
-    clearError()
-    setAction("vpn.action.connecting", target.label)
+    var active = Model.activeWgProfile(profiles)
+    if (active && active.confFile === target.confFile) return
 
     // wg-quick will happily run two tunnels at once, and picking one profile
     // is never a request for both. The controller only enforces this between
     // backends, so the profiles inside this one take each other down: the
-    // active tunnel first, then the one that was asked for.
-    var active = Model.activeWgProfile(profiles)
-    if (active && active.confFile !== target.confFile) {
-      _stage = "handover"
-      connectProcess.command = root.elevate(["down", active.confFile])
-    } else {
-      _stage = "final"
-      connectProcess.command = root.elevate(["up", target.confFile])
-    }
-    connectProcess.running = true
+    // active tunnel first, then the one that was asked for. Both the teardown
+    // and the bring-up are re-verified immediately before they run.
+    var handover = active && active.confFile !== target.confFile ? active.confFile : ""
+    beginAction("connect", target)
+    root.setAction("vpn.action.connecting", target.label)
+    if (handover !== "") root.runVerified("down", handover, "down")
+    else root.runVerified("up", target.confFile, "up")
   }
 
   function disconnect() {
@@ -244,39 +400,43 @@ Item {
     var active = Model.activeWgProfile(profiles)
     if (!active) return
 
-    _desired = 0
-    _stage = "final"
-    clearError()
-    setAction("vpn.action.disconnecting")
-    connectProcess.command = root.elevate(["down", active.confFile])
-    connectProcess.running = true
+    beginAction("disconnect", null)
+    root.setAction("vpn.action.disconnecting")
+    root.runVerified("down", active.confFile, "down")
   }
 
   function reconnect() {
     if (!detected || _working) return
     var active = Model.activeWgProfile(profiles)
     if (!active) return
-    _desired = 1
-    _pendingTarget = active
-    _stage = "handover"
-    clearError()
-    setAction("vpn.action.reconnecting", active.name)
-    connectProcess.command = root.elevate(["down", active.confFile])
-    connectProcess.running = true
+    beginAction("reconnect", active)
+    root.setAction("vpn.action.reconnecting", active.name)
+    root.runVerified("down", active.confFile, "down")
   }
 
   function toggleConnection() {
     if (connected) {
       disconnect()
-      return
+      return "ok"
     }
     if (profiles.length === 1) {
-      connectTo(targets[0])
-    } else if (profiles.length === 0) {
-      setAction("vpn.action.noProfiles", profilesDir)
-    } else {
-      setAction("vpn.action.pickProfile")
+      var target = targets[0]
+      if (!target) return "no profiles"
+      if (target.blocked || target.hasHooks) {
+        root.setError("vpn.action.blocked", "Blocked: Profile contains executable root hooks (PostUp/PreUp). Remove hooks to connect.")
+        root.setAction("vpn.action.blocked")
+        return "blocked"
+      }
+      if (target.active || target.key === currentKey) return "already connected"
+      connectTo(target)
+      return "ok"
     }
+    if (profiles.length === 0) {
+      setAction("vpn.action.noProfiles", profilesDir)
+      return "no profiles"
+    }
+    setAction("vpn.action.pickProfile")
+    return "pick a profile"
   }
 
   function openProfilesFolder() {
@@ -324,19 +484,23 @@ Item {
 
   function removeProfile(target) {
     if (!target || !target.confFile) return
-    root.clearError()
-    root.clearAction()
     if (_working) {
       setError("vpn.error.busy", "A tunnel action is still running. Try again in a moment.")
       return
     }
+    root.clearError()
+    root.clearAction()
 
     // wg-quick down reads the config to undo its routes. Deleting the file
     // first would leave that teardown without the file it needs, so an active
     // profile comes down first and is removed when the command reports back.
+    // It goes through the same preflight as disconnect: a profile that now
+    // carries hooks is neither torn down nor deleted.
     if (root.activeProfile && target.confFile === root.activeProfile.confFile) {
+      beginAction("remove-active", target)
       root._pendingRemoval = target
-      root.disconnect()
+      root.setAction("vpn.action.disconnecting")
+      root.runVerified("down", target.confFile, "down")
       return
     }
     root.runRemove(target)
@@ -368,17 +532,21 @@ Item {
       var item = entries[i]
       var confFile = typeof item === "string" ? item : item.path
       var hasHooks = typeof item === "object" ? item.hasHooks === true : false
+      var unreadable = typeof item === "object" ? item.unreadable === true : false
+      var safe = typeof item === "object" ? item.safe !== false : true
       var name = Model.wgInterfaceFor(confFile)
       if (name === "") continue
       list.push({
         name: name,
         confFile: confFile,
         hasHooks: hasHooks,
+        unreadable: unreadable,
+        safe: safe && !hasHooks && !unreadable,
         active: root.upInterfaces.indexOf(name) !== -1
       })
     }
     root.profiles = list
-    if (_desired !== -1 && (Model.activeWgProfile(list) !== null) === (_desired === 1)) _desired = -1
+    if (_op === "" && _desired !== -1 && (Model.activeWgProfile(list) !== null) === (_desired === 1)) _desired = -1
   }
 
   Timer {
@@ -391,11 +559,14 @@ Item {
   Process {
     id: wgProbe
     command: ["omarchy-cmd-present", "wg"]
-    running: true
+    // Started by the owning controller once the widget knows it is the one
+    // instance responsible for polling (see VpnController.owned).
+    running: false
     stdout: StdioCollector { waitForEnd: true }
     stderr: StdioCollector { waitForEnd: true }
     onExited: function(exitCode) {
       root._wgPresent = exitCode === 0
+      if (!root._wgPresent) root._ready = true
       root._probeFinished()
       // Only ask sudo about wg-quick when there is a wg to elevate. The probe
       // itself never prompts: -n makes sudo fail immediately when a password
@@ -412,6 +583,22 @@ Item {
     stderr: StdioCollector { waitForEnd: true }
     onExited: function(exitCode) {
       root._sudoNoPasswd = exitCode === 0
+      if (root._sudoNoPasswd) sudoWgShowProbe.running = true
+    }
+  }
+
+  // Handshake timestamps sit behind CAP_NET_ADMIN. Try the passwordless sudo
+  // path once when the machine already has NOPASSWD for wg-quick; if that
+  // does not cover wg(8), the row simply stays hidden instead of prompting or
+  // logging a failed sudo every poll.
+  Process {
+    id: sudoWgShowProbe
+    command: ["sudo", "-n", "wg", "show", "all", "latest-handshakes"]
+    running: false
+    stdout: StdioCollector { waitForEnd: true }
+    stderr: StdioCollector { waitForEnd: true }
+    onExited: function(exitCode) {
+      root._sudoWgShow = exitCode === 0
     }
   }
 
@@ -425,10 +612,10 @@ Item {
       "bash", "-c",
       "LC_ALL=C; " +
       "dir=" + Util.shellQuote(root.profilesDir) + "; " +
-      "mkdir -m 0700 -p -- \"$dir\" 2>/dev/null || true; " +
-      "[[ -O \"$dir\" ]] && chmod 0700 -- \"$dir\" 2>/dev/null; " +
+      "if [[ ! -d \"$dir\" ]]; then mkdir -m 0700 -p -- \"$dir\" 2>/dev/null || true; fi; " +
       "for f in \"$dir\"/*.conf; do " +
-      "  [[ -f \"$f\" && -r \"$f\" ]] || continue; " +
+      "  [[ -f \"$f\" ]] || continue; " +
+      "  if [[ ! -r \"$f\" ]]; then printf '%s\\t%s\\n' \"$f\" unreadable; continue; fi; " +
       "  grep -Eiq '^[[:space:]]*(preup|postup|predown|postdown)[[:space:]]*=' \"$f\" 2>/dev/null; " +
       "  status=$?; " +
       "  if (( status == 0 )); then h=has_hooks; elif (( status == 1 )); then h=safe; else h=has_hooks; fi; " +
@@ -440,10 +627,13 @@ Item {
     onExited: function(exitCode) {
       if (exitCode !== 0) {
         root.clearAction()
-        root.lastError = Model.elide(String(listStderr.text || "") || root.tr("vpn.error.list", "Could not list WireGuard profiles"), 160)
+        var listText = String(listStderr.text || "").trim()
+        if (listText !== "") root.setRawError(Model.elide(listText, 160))
+        else root.setError("vpn.error.list", "Could not list WireGuard profiles.")
+        root._listErrorActive = true
         return
       }
-      root.lastError = ""
+      if (root._listErrorActive) root.clearError()
       var entries = Model.parseProfileListing(String(listStdout.text || ""))
       root._pendingFiles = entries
       statusProcess.running = true
@@ -465,6 +655,7 @@ Item {
         : []
       root.applyProfiles(root._pendingFiles || [])
       root._pendingFiles = null
+      root._ready = true
       if (!healthProcess.running) healthProcess.running = true
     }
   }
@@ -479,6 +670,12 @@ Item {
       "bash", "-c",
       "LC_ALL=C; " +
       "dir=" + Util.shellQuote(root.profilesDir) + "; " +
+      "declare -A handshakes=(); " +
+      "while IFS=$'\\t' read -r h_if h_key h_ts; do " +
+      "  [[ \"$h_if\" =~ ^[a-zA-Z0-9_.-]+$ ]] || continue; " +
+      "  [[ \"$h_ts\" =~ ^[0-9]+$ ]] || continue; " +
+      "  if (( h_ts > ${handshakes[$h_if]:-0} )); then handshakes[$h_if]=$h_ts; fi; " +
+      "done < <(" + (root._sudoWgShow ? "sudo -n wg show all latest-handshakes" : "wg show all latest-handshakes") + " 2>/dev/null || true); " +
       "for iface in $(wg show interfaces 2>/dev/null); do " +
       "[[ \"$iface\" =~ ^[a-zA-Z0-9_.-]+$ ]] || continue; " +
       "rx=0; tx=0; ep=\"\"; allowed=\"\"; " +
@@ -489,12 +686,12 @@ Item {
       "  while IFS=\"=\" read -r rawk rawv || [[ -n \"$rawk\" ]]; do " +
       "    k=\"${rawk//[[:space:]]/}\"; v=\"${rawv%%#*}\"; v=\"${v//[[:space:]]/}\"; " +
       "    case \"${k,,}\" in " +
-      "      endpoint) ep=\"$v\" ;; " +
-      "      allowedips) allowed=\"$v\" ;; " +
+      "      endpoint) ep=\"${ep:+$ep,}$v\" ;; " +
+      "      allowedips) allowed=\"${allowed:+$allowed,}$v\" ;; " +
       "    esac; " +
       "  done < \"$conf\"; " +
       "fi; " +
-      "printf \"%s\\t%s\\t%s\\t%s\\t%s\\n\" \"$iface\" \"$rx\" \"$tx\" \"$ep\" \"$allowed\"; " +
+      "printf \"%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n\" \"$iface\" \"$rx\" \"$tx\" \"$ep\" \"$allowed\" \"${handshakes[$iface]:-0}\"; " +
       "done"
     ]
     stdout: StdioCollector { id: healthStdout; waitForEnd: true }
@@ -515,7 +712,7 @@ Item {
       root._previousHealth = next
       root._healthSampleTime = now
 
-      if (root.connected && !pingProcess.running) {
+      if (root.activeNow && root.networkChecksEnabled && !pingProcess.running) {
         pingProcess.running = true
       }
     }
@@ -528,7 +725,7 @@ Item {
     stdout: StdioCollector { id: pingStdout; waitForEnd: true }
     stderr: StdioCollector { waitForEnd: true }
     onExited: function(exitCode) {
-      if (root.connected) {
+      if (root.connected && root.networkChecksEnabled) {
         root.pingInfo = Model.parsePingOutput(String(pingStdout.text || ""))
       } else {
         root.pingInfo = null
@@ -608,6 +805,28 @@ Item {
     }
   }
 
+  // A fresh, unprivileged read of the exact file before every elevated
+  // wg-quick command. Exit 0 is the only result that lets the command run.
+  Process {
+    id: verifyProcess
+    running: false
+    command: []
+    stdout: StdioCollector { waitForEnd: true }
+    stderr: StdioCollector { waitForEnd: true }
+    onExited: function(exitCode) {
+      if (exitCode !== 0) {
+        root.abortAction(
+          "vpn.action.blocked",
+          "Blocked: Profile contains executable root hooks (PostUp/PreUp). Remove hooks to connect.",
+          "",
+          "vpn.action.blocked"
+        )
+        return
+      }
+      root.startElevated()
+    }
+  }
+
   Process {
     id: connectProcess
     running: false
@@ -616,62 +835,72 @@ Item {
     stderr: StdioCollector { id: connectStderr; waitForEnd: true }
     onExited: function(exitCode) {
       var output = String(connectStderr.text || "") + "\n" + String(connectStdout.text || "")
+      var phase = root._phase
+      var op = root._op
 
-      // The old tunnel is down (or refused to come down, which is not a reason
-      // to swallow the connect the user asked for). Either way, bring up the
-      // one they picked.
-      if (root._stage === "handover") {
-        root._stage = ""
-        chainTimer.restart()
-        return
-      }
-
-      root._stage = ""
-      if (exitCode !== 0) {
-        root._desired = -1
-        root.lastError = root.connectError(output)
-      } else {
-        root.lastError = ""
-      }
-      root._pendingTarget = null
-
-      // A removal that was waiting for the tunnel to come down can run now.
-      var pending = root._pendingRemoval
-      if (pending) {
-        root._pendingRemoval = null
-        if (exitCode === 0) {
-          root.runRemove(pending)
-        } else {
-          root.setError("vpn.error.removeActive", "The tunnel could not be disconnected, so the profile was left in place.")
-          root.clearAction()
+      if (phase === "down") {
+        // A failed teardown is final. Bringing the new tunnel up anyway would
+        // leave both up, fighting over routes and DNS.
+        if (exitCode !== 0) {
+          if (op === "remove-active" && !root.isAuthCancellation(exitCode)) {
+            root.abortAction("vpn.error.removeActive", "The tunnel could not be disconnected, so the profile was left in place.")
+          } else {
+            var downError = root.errorInfo(output, exitCode)
+            root.abortAction(downError.key, downError.fallback, downError.raw)
+          }
+          return
         }
-      } else {
-        root.clearAction()
-      }
-
-      settleTimer.ticks = 0
-      settleTimer.restart()
-      root.refresh()
-    }
-  }
-
-  // Starting the second command from inside onExited would re-enter the process
-  // that is still finishing, so the handover hops through the event loop first.
-  Timer {
-    id: chainTimer
-    interval: 0
-    repeat: false
-    onTriggered: {
-      var target = root._pendingTarget
-      if (!target) {
-        root._stage = ""
-        root._desired = -1
-        root.clearAction()
+        root.clearError()
+        if (op === "connect" || op === "reconnect") {
+          var target = root._pendingTarget
+          if (!target || !target.confFile) {
+            root.abortAction("vpn.error.action", "The VPN action could not be started.")
+            return
+          }
+          root.setAction(op === "connect" ? "vpn.action.connecting" : "vpn.action.reconnecting",
+            op === "connect" ? target.label : target.name)
+          // The target may have changed while the old tunnel was going down;
+          // it gets its own fresh preflight before wg-quick up.
+          root.runVerified("up", target.confFile, "up")
+          return
+        }
+        if (op === "disconnect") {
+          root.finishAction()
+          return
+        }
+        if (op === "remove-active") {
+          var pending = root._pendingRemoval
+          root._op = ""
+          root._phase = ""
+          root._nextAction = ""
+          root._nextConf = ""
+          root._pendingTarget = null
+          root._pendingRemoval = null
+          if (pending) {
+            settleTimer.ticks = 0
+            settleTimer.restart()
+            root.runRemove(pending)
+          } else {
+            root.finishAction()
+          }
+          return
+        }
+        root.finishAction()
         return
       }
-      root._stage = "final"
-      connectProcess.command = root.elevate(["up", target.confFile])
-      connectProcess.running = true
+
+      if (phase === "up") {
+        if (exitCode !== 0) {
+          var upError = root.errorInfo(output, exitCode)
+          root.abortAction(upError.key, upError.fallback, upError.raw)
+          return
+        }
+        root.finishAction()
+        return
+      }
+
+      var fallbackError = root.errorInfo(output, exitCode)
+      root.abortAction(fallbackError.key, fallbackError.fallback, fallbackError.raw)
     }
   }
 

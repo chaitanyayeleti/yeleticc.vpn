@@ -2,33 +2,17 @@ import QtQuick
 import Quickshell.Io
 import "Model.js" as Model
 
-// Owns every VPN backend, decides which one the panel is looking at, and polls
-// the detected ones. The panel talks to `active` and never to a specific tool.
-//
-// Backend contract (duck-typed — a backend is any Item exposing these):
-//
-//   backendId, label, glyph            identity for the switcher chips
-//   detected                           tool is installed and has something to offer
-//   setupHint                          what to do about being undetected
-//   connected, summary                 headline state
-//   englishSummary                     the same for the CLI, never translated
-//   details                            [{ label, value }] shown while connected
-//   targets                            [{ key, label, detail, glyph, args }]
-//   emptyText                          shown when targets is empty
-//   busy, actionStatus, lastError      transient feedback
-//   detect(force)                      is the tool here? probing only
-//   refresh()                          ask the tool where it stands
-//   connectTo(target), disconnect(), reconnect(), toggleConnection()
+// Owns the WireGuard backend and its public state. One bar exists per monitor,
+// so the panel creates one controller per instance; only the instance elected
+// by ShellIpc (`owned: true`) polls, pings or looks up the public IP. The
+// other instances display the owner's controller through Panel.vpn.
 Item {
   id: root
   visible: false
 
   property var settings: ({})
   property var strings: null
-
-  // Set when the user picks a chip; "" follows the connected backend or the
-  // first available one.
-  property string selectedId: ""
+  property bool owned: true
 
   function tr(key, fallback) {
     if (root.strings && typeof root.strings.t === "function") {
@@ -38,64 +22,35 @@ Item {
     return fallback !== undefined ? fallback : key
   }
 
-  readonly property var backends: [wireGuard]
-  readonly property var detectedBackends: backends.filter(function(backend) { return backend.detected })
-  readonly property var availableBackends: detectedBackends
+  readonly property var backend: wireGuard
+  readonly property var active: wireGuard.detected ? wireGuard : null
+  readonly property bool anyDetected: wireGuard.detected
+  readonly property bool anyConnected: wireGuard.detected && wireGuard.connected
+  readonly property bool ready: wireGuard.ready
   readonly property int refreshIntervalSec: intSetting("refreshIntervalSec", 15, 5, 600)
-
-  readonly property var active: {
-    var available = availableBackends
-    if (available.length === 0) return null
-
-    for (var i = 0; i < available.length; i++) {
-      if (available[i].backendId === selectedId) return available[i]
-    }
-
-    // Auto: whichever tool is actually carrying traffic wins, so the panel
-    // opens on the connection you are using rather than on a list order.
-    for (var k = 0; k < available.length; k++) {
-      if (available[k].connected) return available[k]
-    }
-    return available[0]
-  }
-
-  readonly property bool anyConnected: availableBackends.some(function(backend) { return backend.connected })
-  readonly property bool anyDetected: availableBackends.length > 0
-
-  readonly property var connectedBackend: {
-    var available = availableBackends
-    for (var i = 0; i < available.length; i++) {
-      if (available[i].connected) return available[i]
-    }
-    return null
-  }
 
   // What the bar tooltip and the hero say. Re-evaluates with the language.
   readonly property string barSummary: {
     if (!anyDetected) return root.tr("vpn.summary.noTool", "No VPN tool installed")
-    var backend = connectedBackend
-    if (!backend) {
-      if (active && active.profiles && active.profiles.length === 0) return root.tr("vpn.summary.noProfiles", "No profiles")
-      return root.tr("vpn.summary.notConnected", "Not connected")
+    if (!wireGuard.connected) {
+      return wireGuard.profiles.length === 0
+        ? root.tr("vpn.summary.noProfiles", "No profiles")
+        : root.tr("vpn.summary.notConnected", "Not connected")
     }
-    return backend.label + " · " + backend.summary
+    return wireGuard.label + " · " + wireGuard.summary
   }
 
   // IPC output is read by scripts and stays in English, like every other
   // diagnostic in the shell.
   readonly property string statusEnglish: {
     if (!anyDetected) return "No VPN tool installed"
-    var backend = connectedBackend
-    if (!backend) {
-      if (active && active.profiles && active.profiles.length === 0) return "No profiles"
-      return "Not connected"
+    if (!wireGuard.connected) {
+      return wireGuard.profiles.length === 0 ? "No profiles" : "Not connected"
     }
-    return backend.label + " · " + backend.englishSummary
+    return wireGuard.label + " · " + wireGuard.englishSummary
   }
 
-  // An installed tool with nothing to show explains itself, so the panel does
-  // not tell you to install what you already have.
-  readonly property string setupHint: backends.length > 0 ? backends[0].setupHint : ""
+  readonly property string setupHint: wireGuard.setupHint
 
   // ------------------------------------------------------------- public IP & Geo
 
@@ -120,6 +75,11 @@ Item {
   property bool ipFailed: false
   property bool _ipPending: false
   property int _ipRetryCount: 0
+  // Incremented whenever a lookup's connection context is abandoned. Each
+  // request tags itself at start and a mismatched reply is discarded, so a
+  // slow request can never repaint the previous exit IP on a new connection.
+  property int _ipGeneration: 0
+  property int _ipRequestGeneration: 0
 
   readonly property bool ipLookupEnabled: setting("lookupPublicIp", true) === true
   readonly property bool notificationsEnabled: setting("notifications", true) === true
@@ -129,23 +89,20 @@ Item {
   // which is the only thing that should cost a network round trip. No polling.
   // The English summary keeps a language switch from looking like a new tunnel.
   readonly property string connectionKey: {
-    var activeBackend = null
-    for (var i = 0; i < availableBackends.length; i++) {
-      if (availableBackends[i]._activeNow) {
-        activeBackend = availableBackends[i]
-        break
-      }
-    }
-    if (!activeBackend) return "direct"
-    var sum = String(activeBackend.englishSummary || "").trim()
+    if (!wireGuard.activeNow) return "direct"
+    var sum = String(wireGuard.englishSummary || "").trim()
     if (sum === "" || sum === "Not connected" || sum === "No profiles") {
-      var prof = activeBackend.activeProfile
+      var prof = wireGuard.activeProfile
       if (prof && prof.name) sum = prof.name
       else return "direct"
     }
-    return activeBackend.backendId + "|" + sum
+    return wireGuard.backendId + "|" + sum
   }
 
+  // The first settled state after probe + profile refresh is the baseline.
+  // A shell restart with a tunnel already up must not announce itself or
+  // start a startup-only IP request; only changes after that do.
+  property bool _baselineAdopted: false
   property string _previousConnectionKey: ""
   property string _lastNotifiedKey: ""
 
@@ -156,7 +113,7 @@ Item {
   }
 
   function notify(title, message, glyph, urgency) {
-    if (!notificationsEnabled) return
+    if (!root.owned || !notificationsEnabled) return
     var u = urgency || "normal"
     var g = glyph || Model.GLYPH_SHIELD
     // --exec takes the click command as separate argv words; passing one
@@ -181,6 +138,7 @@ Item {
     interval: 800
     repeat: false
     onTriggered: {
+      if (!root.owned) return
       if (connectionKey === "direct" && _lastNotifiedKey !== "direct" && _lastNotifiedKey !== "") {
         _lastNotifiedKey = "direct"
         notify(root.tr("vpn.notify.disconnected", "VPN Disconnected"),
@@ -202,22 +160,61 @@ Item {
     _ipRetryCount = 0
   }
 
+  function cancelIpLookup() {
+    _ipGeneration += 1
+    _ipPending = false
+    ipRetryTimer.stop()
+    ipSettle.stop()
+    actionIpTimer.stop()
+    if (ipProcess.running) ipProcess.running = false
+    ipFetching = false
+  }
+
+  function adoptBaseline() {
+    if (!root.owned || root._baselineAdopted) return
+    root._baselineAdopted = true
+    root._previousConnectionKey = root.connectionKey
+    root._lastNotifiedKey = root.connectionKey
+    root.cancelIpLookup()
+    root.clearGeo()
+    root.ipFetching = false
+  }
+
+  onReadyChanged: {
+    if (root.ready && !root._baselineAdopted) root.adoptBaseline()
+  }
+
+  onOwnedChanged: {
+    if (!root.owned) {
+      root.cancelIpLookup()
+      disconnectNotifyTimer.stop()
+      // The next owner will establish its own baseline after a fresh scan;
+      // this copy's idle backend must not report its old ready state.
+      wireGuard._ready = false
+      return
+    }
+    root._baselineAdopted = false
+    // Force a fresh probe/scan for the new ownership before adopting a
+    // baseline, so an idle backend's old ready state cannot be reused.
+    wireGuard._ready = false
+    root.refreshAll(true)
+  }
+
   onConnectionKeyChanged: {
+    if (!root.owned || !root._baselineAdopted) return
     var oldKey = _previousConnectionKey
     _previousConnectionKey = connectionKey
     clearGeo()
+    cancelIpLookup()
     if (ipLookupEnabled) {
       ipFetching = true
       ipSettle.restart()
-    } else {
-      ipFetching = false
     }
 
     if (oldKey !== "" && oldKey !== undefined) {
       if (connectionKey !== "direct") {
         disconnectNotifyTimer.stop()
-        var backend = connectedBackend
-        var summary = backend ? backend.summary : ""
+        var summary = wireGuard.summary
         if (summary !== "" && _lastNotifiedKey !== connectionKey) {
           _lastNotifiedKey = connectionKey
           notify(root.tr("vpn.notify.connected", "VPN Connected"), summary, Model.GLYPH_SHIELD, "normal")
@@ -229,32 +226,29 @@ Item {
   }
 
   onIpLookupEnabledChanged: {
+    if (!root.owned) return
     if (ipLookupEnabled) {
-      if (publicIp === "") ipSettle.restart()
+      if (publicIp === "" && root._baselineAdopted) ipSettle.restart()
     } else {
-      ipSettle.stop()
-      ipRetryTimer.stop()
+      cancelIpLookup()
       clearGeo()
       ipFetching = false
     }
   }
 
-  // A shell restart inherits whatever tunnel was already up, so no change ever
-  // fires. Adopt the current key without inventing a notification; the first
-  // real change after that is what gets announced.
   Component.onCompleted: {
-    _previousConnectionKey = connectionKey
-    _lastNotifiedKey = connectionKey
+    if (root.owned && root.ready) root.adoptBaseline()
   }
 
   function refreshPublicIp() {
-    if (!ipLookupEnabled) return
+    if (!root.owned || !ipLookupEnabled) return
     if (ipProcess.running) {
       _ipPending = true
       return
     }
     if (publicIp === "") ipFetching = true
     ipFailed = false
+    _ipRequestGeneration = _ipGeneration
     ipProcess.running = true
   }
 
@@ -264,7 +258,7 @@ Item {
     id: ipSettle
     interval: 900
     repeat: false
-    onTriggered: root.refreshPublicIp()
+    onTriggered: if (root.owned) root.refreshPublicIp()
   }
 
   Timer {
@@ -272,20 +266,19 @@ Item {
     interval: 2000
     repeat: false
     onTriggered: {
-      if (root.publicIp === "") {
-        root.refreshPublicIp()
-      }
+      if (root.owned && root.ipLookupEnabled && root.publicIp === "") root.refreshPublicIp()
     }
   }
 
-  // A reconnect turns the same tunnel back on, so connectionKey does not
-  // change and the normal on-change lookup never fires. Give wg-quick time to
-  // finish before asking what the exit address is now.
+  // Disconnect/reconnect can leave connectionKey unchanged (a reconnect of
+  // the same profile) or change it only after the command finishes. This
+  // fallback refresh covers both; a real key change stops it and uses the
+  // normal ipSettle path.
   Timer {
-    id: reconnectIpTimer
+    id: actionIpTimer
     interval: 2500
     repeat: false
-    onTriggered: if (root.ipLookupEnabled) root.refreshPublicIp()
+    onTriggered: if (root.owned && root.ipLookupEnabled) root.refreshPublicIp()
   }
 
   // Over HTTPS, and not by accident: a bare hostname would leave curl on plain
@@ -306,6 +299,13 @@ Item {
     stdout: StdioCollector { id: ipStdout; waitForEnd: true }
     stderr: StdioCollector { waitForEnd: true }
     onExited: function(exitCode) {
+      if (root._ipRequestGeneration !== root._ipGeneration) {
+        if (root._ipPending && root.owned && root.ipLookupEnabled) {
+          root._ipPending = false
+          root.refreshPublicIp()
+        }
+        return
+      }
       root.ipFetching = false
       var raw = String(ipStdout.text || "")
       var geo = Model.parseGeoIp(raw)
@@ -348,48 +348,43 @@ Item {
     return n
   }
 
-  function selectBackend(backendId) {
-    root.selectedId = String(backendId || "")
-    var backend = root.active
-    if (backend) backend.refresh()
+  function primeIpAfterAction() {
+    cancelIpLookup()
+    clearGeo()
+    if (ipLookupEnabled) {
+      ipFetching = true
+      actionIpTimer.restart()
+    }
   }
 
-  // Two tunnels up at once is never what anyone means by "connect". Bringing
-  // one up therefore takes every other backend down first, and the new
-  // connection waits for them so the tools do not fight over the routes.
-  function connectVia(backend, target) {
-    runExclusive(backend, function() { backend.connectTo(target) })
+  function connectTo(target) {
+    if (!root.owned || !target || wireGuard.busy) return
+    if (!target.active && target.key !== wireGuard.currentKey && !target.blocked) primeIpAfterAction()
+    wireGuard.connectTo(target)
   }
 
   function toggleActive() {
-    var backend = root.active
-    if (!backend) return
-    if (backend.connected) {
+    if (!wireGuard.detected) return "no backend"
+    if (wireGuard.busy) return "busy"
+    if (wireGuard.connected) {
       disconnectActive()
-      return
+      return "ok"
     }
-    runExclusive(backend, function() { backend.toggleConnection() })
+    return wireGuard.toggleConnection()
   }
 
-  // Every disconnect goes through here rather than straight to the backend,
-  // because a connect still queued behind somebody else's teardown is part of
-  // the request being withdrawn. Left in place it lands seconds later and
-  // reconnects the tunnel the user just asked to bring down.
   function disconnectActive() {
-    var backend = root.active
-    if (!backend) return
-    cancelPending()
+    if (!wireGuard.detected) return
     clearNotice()
-    backend.disconnect()
+    primeIpAfterAction()
+    wireGuard.disconnect()
   }
 
   function reconnectActive() {
-    var backend = root.active
-    if (!backend || !backend.connected || backend.busy) return
-    cancelPending()
+    if (!wireGuard.detected || !wireGuard.connected || wireGuard.busy) return
     clearNotice()
-    backend.reconnect()
-    reconnectIpTimer.restart()
+    primeIpAfterAction()
+    wireGuard.reconnect()
   }
 
   // A warning about the connect that is about to run, kept here rather than on
@@ -415,73 +410,6 @@ Item {
     noticeTimer.stop()
   }
 
-  function cancelPending() {
-    exclusiveWait.running = false
-    exclusiveWait.ticks = 0
-    root._pendingAction = null
-    root._pendingBackend = null
-  }
-
-  function runExclusive(backend, action) {
-    clearNotice()
-
-    var others = otherConnected(backend)
-    if (others.length === 0) {
-      // Nothing to wait for — but something queued behind an earlier teardown
-      // may still be waiting, and it is the request this one replaces. Running
-      // both lands on the first target after the second one was asked for.
-      cancelPending()
-      action()
-      return
-    }
-
-    for (var i = 0; i < others.length; i++) {
-      others[i].disconnect()
-    }
-    // Picking a second target while the first is still waiting means the second
-    // one: nobody clicks two countries wanting both. The deadline stays where
-    // the first click put it, though — resetting it on every click would let an
-    // impatient user push the bail-out back indefinitely and leave the panel
-    // waiting on a teardown that is never going to land.
-    if (!exclusiveWait.running) exclusiveWait.ticks = 0
-    root._pendingAction = action
-    root._pendingBackend = backend
-    exclusiveWait.restart()
-  }
-
-  function otherConnected(backend) {
-    return availableBackends.filter(function(candidate) {
-      return candidate !== backend && candidate.connected
-    })
-  }
-
-  property var _pendingAction: null
-  property var _pendingBackend: null
-
-  // The backends report their new state through their own polling, so wait for
-  // them to actually report down rather than assuming the disconnect landed.
-  // Giving up after ~10s still runs the action: a stuck teardown should not
-  // silently swallow the connect the user asked for.
-  Timer {
-    id: exclusiveWait
-    property int ticks: 0
-    interval: 700
-    repeat: true
-    running: false
-    onTriggered: {
-      ticks += 1
-      var action = root._pendingAction
-      if (!action) { exclusiveWait.running = false; return }
-
-      if (root.otherConnected(root._pendingBackend).length === 0 || ticks >= 15) {
-        exclusiveWait.running = false
-        root._pendingAction = null
-        root._pendingBackend = null
-        action()
-      }
-    }
-  }
-
   // Binaries do not come and go while the shell runs, so a tool that answered
   // "not installed" is asked once and then left alone; the poll would otherwise
   // spawn a probe per missing tool every interval, forever, to re-answer a
@@ -489,11 +417,9 @@ Item {
   // the panel, pressing r, middle-clicking the icon — which is exactly when
   // something might have been installed since.
   function refreshAll(force) {
-    var recheck = force === true
-    for (var i = 0; i < backends.length; i++) {
-      backends[i].detect(recheck)
-      backends[i].refresh()
-    }
+    if (!root.owned) return
+    wireGuard.detect(force === true)
+    wireGuard.refresh()
   }
 
   WireGuardBackend {
@@ -506,7 +432,7 @@ Item {
   Timer {
     interval: root.refreshIntervalSec * 1000
     repeat: true
-    running: true
+    running: root.owned
     triggeredOnStart: true
     onTriggered: root.refreshAll()
   }

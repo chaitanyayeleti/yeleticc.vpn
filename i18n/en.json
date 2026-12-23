@@ -93,5 +93,13 @@
   "vpn.notify.disconnected": "VPN Disconnected",
   "vpn.notify.direct": "Reverted to direct network",
   "vpn.empty.noProfiles": "No profiles yet. Drop a WireGuard *.conf in %1",
-  "vpn.error.resolvconf": "WireGuard could not set DNS because resolvconf is missing. Install systemd-resolvconf or openresolv from the official repositories."
+  "vpn.error.resolvconf": "WireGuard could not set DNS because resolvconf is missing. Install systemd-resolvconf or openresolv from the official repositories.",
+  "vpn.error.action": "The VPN action could not be started.",
+  "vpn.error.command": "The WireGuard command failed.",
+  "vpn.error.authCancelled": "Authentication was cancelled.",
+  "vpn.error.authRefused": "Authentication was refused.",
+  "vpn.polkit.connect": "Connect to WireGuard profile %1",
+  "vpn.polkit.reconnect": "Reconnect WireGuard profile %1",
+  "vpn.polkit.disconnect": "Disconnect WireGuard profile %1",
+  "vpn.target.unreadable": "Blocked: profile is unreadable"
 }

@@ -14,9 +14,11 @@
 // context's prototypes and every deepStrictEqual would fail on realm alone.
 
 const fs = require("fs")
+const os = require("os")
 const path = require("path")
 const vm = require("vm")
 const assert = require("assert")
+const { execFileSync } = require("child_process")
 
 const source = fs.readFileSync(path.join(__dirname, "..", "Model.js"), "utf8")
   .replace(/^\s*\.pragma\s+library\s*$/m, "")
@@ -72,6 +74,16 @@ test("elide keeps short text and collapses whitespace", () => {
   eq(Model.elide("abcdefghijk", 10), "abcdefghi…")
   eq(Model.elide(null, 10), "")
   eq(Model.elide("anything", 0), "anything")
+})
+
+test("resolveProfilesDir resolves home and relative paths deterministically", () => {
+  eq(Model.resolveProfilesDir("~/.config/omarchy/vpn/profiles", "/home/u"), "/home/u/.config/omarchy/vpn/profiles")
+  eq(Model.resolveProfilesDir("~", "/home/u"), "/home/u")
+  eq(Model.resolveProfilesDir("~/vpn", "/home/u"), "/home/u/vpn")
+  eq(Model.resolveProfilesDir("/etc/wireguard", "/home/u"), "/etc/wireguard")
+  eq(Model.resolveProfilesDir("vpn", "/home/u"), "/home/u/vpn")
+  eq(Model.resolveProfilesDir("", "/home/u"), "/home/u/.config/omarchy/vpn/profiles")
+  eq(Model.resolveProfilesDir(null, "/home/u"), "/home/u/.config/omarchy/vpn/profiles")
 })
 
 // --------------------------------------------------------------- public IP
@@ -184,6 +196,17 @@ test("parseSysfsStats extracts interface statistics and profile metadata without
   eq(health.minipc_canada.rxBytes, 428036)
   eq(health.minipc_canada.txBytes, 5028832)
   eq(health.minipc_canada.defaultRoute, true)
+})
+
+test("parseSysfsStats aggregates every peer and reads the handshake timestamp", () => {
+  const sample = "wg0\t10\t20\t198.51.100.1:51820,198.51.100.2:51820\t10.0.0.0/24,0.0.0.0/0\t1700000000\n"
+  const health = Model.parseSysfsStats(sample)
+  eq(health.wg0.endpoints, ["198.51.100.1:51820", "198.51.100.2:51820"])
+  eq(health.wg0.defaultRoute, true)
+  eq(health.wg0.lastHandshake, 1700000000)
+  const noHandshake = Model.parseSysfsStats("wg0\t10\t20\t198.51.100.1:51820\t10.0.0.0/24\n")
+  eq(noHandshake.wg0.lastHandshake, 0)
+  eq(noHandshake.wg0.defaultRoute, false)
 })
 
 test("wgInterfaceFor derives the interface name from the config basename", () => {
@@ -332,6 +355,20 @@ test("parsePingOutput handles packet loss and failures", () => {
   eq(Model.formatPacketLoss(null), "—")
 })
 
+test("profileForTarget matches keys, names and .conf spellings but not display text", () => {
+  const targets = [
+    { key: "profile:wg_client", name: "wg_client", label: "wg_client", detail: "WireGuard profile" },
+    { key: "profile:wg_home", name: "wg_home", label: "wg_home", detail: "Connected" }
+  ]
+  eq(Model.profileForTarget(targets, "wg_client").name, "wg_client")
+  eq(Model.profileForTarget(targets, "wg_client.conf").name, "wg_client")
+  eq(Model.profileForTarget(targets, "profile:wg_home").name, "wg_home")
+  eq(Model.profileForTarget(targets, "WireGuard profile"), null)
+  eq(Model.profileForTarget(targets, "Connected"), null)
+  eq(Model.profileForTarget(targets, "country:CA"), null)
+  eq(Model.profileForTarget(targets, ""), null)
+})
+
 test("wgTargets handles empty profiles array", () => {
   eq(Model.wgTargets([], english), [])
 })
@@ -348,14 +385,18 @@ test("hasDangerousHooks detects PreUp/PostUp/PreDown/PostDown root execution dir
   eq(Model.hasDangerousHooks("[Interface]\nPrivateKey = abc\nAddress = 10.0.0.1/24\n[Peer]\nPublicKey = def\nEndpoint = 1.2.3.4:51820\nAllowedIPs = 0.0.0.0/0"), false)
 })
 
-test("parseProfileListing parses files and flags hook status", () => {
-  const sample = "/p/safe.conf\tsafe\n/p/evil.conf\thas_hooks\n"
+test("parseProfileListing parses files, hooks, unreadable files and unknown statuses", () => {
+  const sample = "/p/safe.conf\tsafe\n/p/evil.conf\thas_hooks\n/p/locked.conf\tunreadable\n/p/odd.conf\tweird\n"
   const entries = Model.parseProfileListing(sample)
-  eq(entries.length, 2)
+  eq(entries.length, 4)
   eq(entries[0].path, "/p/safe.conf")
   eq(entries[0].hasHooks, false)
+  eq(entries[0].safe, true)
   eq(entries[1].path, "/p/evil.conf")
   eq(entries[1].hasHooks, true)
+  eq(entries[2].unreadable, true)
+  eq(entries[2].safe, false)
+  eq(entries[3].safe, false)
 })
 
 test("wgTargets blocks profiles with dangerous root hooks", () => {
@@ -373,6 +414,18 @@ test("wgTargets blocks profiles with dangerous root hooks", () => {
   eq(targets[1].glyph, Model.GLYPH_SHIELD_OFF)
 })
 
+test("wgTargets blocks unreadable and unknown-status profiles", () => {
+  const targets = Model.wgTargets([
+    { name: "locked", confFile: "/p/locked.conf", active: false, unreadable: true, safe: false },
+    { name: "odd", confFile: "/p/odd.conf", active: false, safe: false }
+  ], english)
+  eq(targets[0].blocked, true)
+  eq(targets[0].detail, "Blocked: profile is unreadable")
+  eq(targets[0].glyph, Model.GLYPH_SHIELD_OFF)
+  eq(targets[1].blocked, true)
+  eq(targets[1].detail, "WireGuard profile")
+})
+
 test("parsePublicIp sanitizes against XSS, command injection, and SSRF payloads", () => {
   eq(Model.parsePublicIp("1.2.3.4; rm -rf /"), "")
   eq(Model.parsePublicIp("<script>alert(1)</script>"), "")
@@ -385,6 +438,35 @@ test("wgInterfaceFor handles path traversal and special characters safely", () =
   eq(Model.wgInterfaceFor("../../../etc/shadow.conf"), "shadow")
   eq(Model.wgInterfaceFor("/home/user/.config/vpn/work.conf"), "work")
   eq(Model.wgInterfaceFor("simple.conf"), "simple")
+})
+
+test("production profile scanner passes safe files and refuses hooks, missing and unreadable files", () => {
+  const quote = (value) => "'" + String(value).replace(/'/g, "'\\''") + "'"
+  const scan = (file) => {
+    try {
+      execFileSync("bash", ["-c", Model.profileScanCommand(quote(file))], { stdio: "pipe" })
+      return 0
+    } catch (error) {
+      return error.status === undefined ? 1 : error.status
+    }
+  }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vpn-scan-"))
+  const safe = path.join(dir, "safe.conf")
+  const hooks = path.join(dir, "hooks.conf")
+  const locked = path.join(dir, "locked.conf")
+  try {
+    fs.writeFileSync(safe, "[Interface]\nPrivateKey = x\n[Peer]\nEndpoint = 198.51.100.1:51820\nAllowedIPs = 0.0.0.0/0\n")
+    fs.writeFileSync(hooks, "[Interface]\nPostUp = /usr/bin/id\n")
+    fs.writeFileSync(locked, "[Interface]\nPrivateKey = x\n")
+    fs.chmodSync(locked, 0o000)
+    eq(scan(safe), 0)
+    assert.notStrictEqual(scan(hooks), 0)
+    assert.notStrictEqual(scan(path.join(dir, "missing.conf")), 0)
+    if (process.getuid && process.getuid() !== 0) assert.notStrictEqual(scan(locked), 0)
+  } finally {
+    try { fs.chmodSync(locked, 0o600) } catch (e) {}
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 // ------------------------------------------------------------------ report

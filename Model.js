@@ -60,6 +60,18 @@ function detail(label, value) {
   return { label: label, value: String(value === undefined || value === null ? "" : value) }
 }
 
+// Settings hold a directory path; resolve ~ and relative paths against the
+// home directory so a bare name can never depend on the shell process's cwd.
+function resolveProfilesDir(raw, home) {
+  var dir = String(raw === undefined || raw === null ? "" : raw).trim()
+  if (dir === "") dir = "~/.config/omarchy/vpn/profiles"
+  var base = String(home || "")
+  if (dir === "~") return base
+  if (dir.indexOf("~/") === 0) return base + dir.substring(1)
+  if (dir.charAt(0) !== "/") return base + "/" + dir
+  return dir
+}
+
 // -------------------------------------------------------------- public IP
 
 function isIPv4(text) {
@@ -198,7 +210,14 @@ function parseSysfsStats(raw) {
     if (iface === "") continue
     var rx = parseInt(fields[1], 10) || 0
     var tx = parseInt(fields[2], 10) || 0
-    var endpoint = sanitizeField(fields[3], 80)
+    // Comma-separated across all peers in the profile. Endpoint hosts cannot
+    // contain a comma, and AllowedIPs is itself a comma-separated list.
+    var rawEndpoints = String(fields[3] || "").split(",")
+    var endpoints = []
+    for (var e = 0; e < rawEndpoints.length; e++) {
+      var endpoint = sanitizeField(rawEndpoints[e], 80)
+      if (endpoint !== "" && endpoints.indexOf(endpoint) === -1) endpoints.push(endpoint)
+    }
     var allowed = String(fields[4] || "").split(",")
     var defaultRoute = false
     for (var j = 0; j < allowed.length; j++) {
@@ -206,8 +225,8 @@ function parseSysfsStats(raw) {
       if (cidr === "0.0.0.0/0" || cidr === "::/0") defaultRoute = true
     }
     health[iface] = {
-      endpoints: endpoint !== "" ? [endpoint] : [],
-      lastHandshake: 0,
+      endpoints: endpoints,
+      lastHandshake: parseInt(fields[5], 10) || 0,
       rxBytes: rx,
       txBytes: tx,
       defaultRoute: defaultRoute
@@ -379,6 +398,19 @@ function hasDangerousHooks(confText) {
   return false
 }
 
+// The exact shell predicate used before every elevated wg-quick command.
+// Kept here so tests exercise the production scanner rather than a duplicate:
+// exit 0 means readable and free of root-execution directives, and every other
+// result (hook found, missing, unreadable, grep error) is a refusal.
+function profileScanCommand(quotedConf) {
+  return "LC_ALL=C; f=" + String(quotedConf || "") + "; " +
+    "[[ -f \"$f\" && -r \"$f\" ]] || exit 1; " +
+    "grep -Eiq '^[[:space:]]*(preup|postup|predown|postdown)[[:space:]]*=' \"$f\" 2>/dev/null; " +
+    "status=$?; " +
+    "if (( status == 1 )); then exit 0; fi; " +
+    "exit 1"
+}
+
 function parseProfileListing(raw) {
   var list = []
   var lines = String(raw || "").split("\n")
@@ -387,10 +419,17 @@ function parseProfileListing(raw) {
     if (line === "") continue
     var parts = line.split("\t")
     var path = parts[0].trim()
-    var hasHooks = parts.length > 1 ? parts[1].trim() === "has_hooks" : false
-    if (path !== "") {
-      list.push({ path: path, hasHooks: hasHooks })
-    }
+    if (path === "") continue
+    var status = parts.length > 1 ? parts[1].trim() : "safe"
+    var hasHooks = status === "has_hooks"
+    var unreadable = status === "unreadable"
+    list.push({
+      path: path,
+      status: status,
+      hasHooks: hasHooks,
+      unreadable: unreadable,
+      safe: status === "safe"
+    })
   }
   return list
 }
@@ -399,24 +438,44 @@ function wgTargets(profiles, tr) {
   var targets = []
   for (var i = 0; i < profiles.length; i++) {
     var profile = profiles[i]
-    var detailText = profile.hasHooks
-      ? trText(tr, "vpn.target.blocked", "Blocked: contains root hooks")
-      : (profile.active
-        ? trText(tr, "vpn.target.connected", "Connected")
-        : trText(tr, "vpn.target.profile", "WireGuard profile"))
+    var blocked = profile.hasHooks === true || profile.unreadable === true || profile.safe === false
+    var detailText = profile.unreadable === true
+      ? trText(tr, "vpn.target.unreadable", "Blocked: profile is unreadable")
+      : (profile.hasHooks === true
+        ? trText(tr, "vpn.target.blocked", "Blocked: contains root hooks")
+        : (profile.active
+          ? trText(tr, "vpn.target.connected", "Connected")
+          : trText(tr, "vpn.target.profile", "WireGuard profile")))
     targets.push({
       key: "profile:" + profile.name,
       name: profile.name,
       label: profile.name,
       detail: detailText,
-      glyph: profile.hasHooks ? GLYPH_SHIELD_OFF : GLYPH_SHIELD,
+      glyph: blocked ? GLYPH_SHIELD_OFF : GLYPH_SHIELD,
       confFile: profile.confFile,
       active: profile.active,
       hasHooks: profile.hasHooks === true,
-      blocked: profile.hasHooks === true
+      unreadable: profile.unreadable === true,
+      blocked: blocked
     })
   }
   return targets
+}
+
+// IPC resolves a user-supplied name against real profile targets only. A
+// display-only value such as "WireGuard profile" or "Connected" is never an
+// identifier, and a .conf suffix is accepted because users copy file names.
+function profileForTarget(targets, wanted) {
+  var text = String(wanted === undefined || wanted === null ? "" : wanted).trim()
+  if (text === "") return null
+  var bare = text.replace(/\.conf$/i, "")
+  for (var i = 0; i < targets.length; i++) {
+    var candidate = targets[i]
+    if (candidate.key === text || candidate.key === "profile:" + bare
+        || candidate.label === text || candidate.label === bare
+        || candidate.name === bare) return candidate
+  }
+  return null
 }
 
 function activeWgProfile(profiles) {
